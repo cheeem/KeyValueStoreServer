@@ -18,11 +18,11 @@
 #include "queue.h"
 #include "store.h"
 
-static const char RESP_BUF_200[] = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
-static const char RESP_BUF_404[] = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n";
-static const char RESP_BUF_400[] = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-static const char RESP_BUF_413[] = "HTTP/1.1 413 Content Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-static const char RESP_BUF_503[] = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+static const uint8_t RESP_BUF_200[] = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+static const uint8_t RESP_BUF_404[] = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n";
+static const uint8_t RESP_BUF_400[] = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+static const uint8_t RESP_BUF_413[] = "HTTP/1.1 413 Content Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+static const uint8_t RESP_BUF_503[] = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
 
 #define PORT 8080
 #define THREADS_LEN 1
@@ -235,8 +235,6 @@ static void conn_start_close(struct worker* w, struct conn* c) {
   conn_advance_close(w, c);
 }
 
-
-
 static int name_is(const uint8_t *name, size_t name_len, const char *lit) {
   size_t lit_len = strlen(lit);
   int lengths_differ = lit_len != name_len;
@@ -257,18 +255,18 @@ static int has_token(const uint8_t *p, const uint8_t *end, const char *token) {
   return 0;
 }
 
-static int is_json_ws(uint8_t ch) {
+static int is_json_whitspace(uint8_t ch) {
   return ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n';
 }
 
-static uint32_t json_ws(const uint8_t *b, uint32_t i, uint32_t n) {
-  while(i < n && is_json_ws(b[i])) i++;
-  return i;
-}
+// TODO: refactor parsing to use token based logic with buffers for strings
+// TODO: move parsing logic into its own .c file with header
+// TODO: keep this logic, place new token-based logic in its own .c + .h file
+// TODO; swap #include and compare
 
 // consumes one expected byte at b[*i], advancing *i on success
-static int json_expect_byte(const uint8_t *b, uint32_t *i, uint32_t n, uint8_t want) {
-  int out_of_bytes = *i >= n;
+static int json_expect_byte(const uint8_t *b, uint32_t *i, uint32_t len, uint8_t want) {
+  int out_of_bytes = *i >= len;
   if(out_of_bytes) return -1;
 
   int wrong_byte = b[*i] != want;
@@ -280,40 +278,43 @@ static int json_expect_byte(const uint8_t *b, uint32_t *i, uint32_t n, uint8_t w
 
 // accepts exactly {"value": "<string>"} with optional whitespace.
 // the value stays JSON-escaped; *val points into b.
-static int parse_json_value(const uint8_t *b, uint32_t n, const uint8_t **val, uint32_t *val_len) {
-  uint32_t i = json_ws(b, 0, n);
-  if(json_expect_byte(b, &i, n, '{') < 0) return -1;
+static int parse_json_value(const uint8_t *b, uint32_t len, const uint8_t **val, uint32_t *val_len) {
+  uint32_t i = 0;
+  while(i < len && is_json_whitspace(b[i])) i++;
+  if(json_expect_byte(b, &i, len, '{') < 0) return -1;
 
-  i = json_ws(b, i, n);
-  int key_cannot_fit = n - i < RESP_GET_JSON_KEY_LEN;
+  while(i < len && is_json_whitspace(b[i])) i++;
+  int key_cannot_fit = len - i < RESP_GET_JSON_KEY_LEN;
   if(key_cannot_fit) return -1;
 
   int key_is_not_value = memcmp(b + i, RESP_GET_JSON_KEY, RESP_GET_JSON_KEY_LEN) != 0;
   if(key_is_not_value) return -1;
   i += RESP_GET_JSON_KEY_LEN;
 
-  i = json_ws(b, i, n);
-  if(json_expect_byte(b, &i, n, ':') < 0) return -1;
+  while(i < len && is_json_whitspace(b[i])) i++;
+  if(json_expect_byte(b, &i, len, ':') < 0) return -1;
 
-  i = json_ws(b, i, n);
-  if(json_expect_byte(b, &i, n, '"') < 0) return -1;
+  while(i < len && is_json_whitspace(b[i])) i++;
+  if(json_expect_byte(b, &i, len, '"') < 0) return -1;
 
   uint32_t start = i;
-  while(i < n && b[i] != '"') {
+  while(i < len && b[i] != '"') {
     int is_escape = b[i] == '\\';
     i += is_escape ? 2 : 1;       // an escape consumes the next byte too
   }
 
-  int string_unterminated = i >= n;
+  int string_unterminated = i >= len;
   if(string_unterminated) return -1;
 
   *val = b + start;
   *val_len = i - start;
 
-  i = json_ws(b, i + 1, n);
-  if(json_expect_byte(b, &i, n, '}') < 0) return -1;
+  i++;
+  while(i < len && is_json_whitspace(b[i])) i++;
+  if(json_expect_byte(b, &i, len, '}') < 0) return -1;
 
-  int trailing_garbage = json_ws(b, i, n) != n;
+  while(i < len && is_json_whitspace(b[i])) i++;
+  int trailing_garbage = i != len;
   if(trailing_garbage) return -1;
 
   return 0;
@@ -365,26 +366,25 @@ static enum parse_result parse_request_line(const uint8_t *p, const uint8_t *end
   return PR_OK;
 }
 
-static enum parse_result parse_content_length(const uint8_t *p, const uint8_t *end, uint32_t *clen) {
+static enum parse_result parse_content_length(const uint8_t *p, const uint8_t *end, uint32_t *content_len) {
   int empty = p == end;
   if(empty) return PR_BAD;
 
-  uint32_t n = 0;
+  uint32_t len = 0;
   for(; p < end; p++) {
-    int not_a_digit = *p < '0' || *p > '9';
-    if(not_a_digit) return PR_BAD;
-
-    n = n * 10 + (*p - '0');
-
-    int too_big = n > REQ_BUF_CAP; // checked every digit, so n can never overflow
-    if(too_big) return PR_TOO_BIG;
+    int not_digit = *p < '0' || *p > '9';
+    if(not_digit) return PR_BAD;
+    len = len * 10 + (*p - '0');
   }
 
-  *clen = n;
+  int too_big = len > REQ_BUF_CAP;
+  if(too_big) return PR_TOO_BIG;
+
+  *content_len = len;
   return PR_OK;
 }
 
-static int is_header_ws(uint8_t ch) {
+static int is_header_whitspace(uint8_t ch) {
   return ch == ' ' || ch == '\t';
 }
 
@@ -393,8 +393,8 @@ static enum parse_result parse_headers(
   const uint8_t *p,
   const uint8_t *hend,
   struct req_view *v,
-  uint32_t *clen,
-  int *have_clen
+  uint32_t *content_len,
+  int *have_content_len
 ) {
   while(p < hend) {
     const uint8_t *line_end = memmem(p, hend - p, "\r\n", 2);
@@ -406,8 +406,8 @@ static enum parse_result parse_headers(
 
     const uint8_t *val_start = colon + 1;
     const uint8_t *val_end = line_end;
-    while(val_start < val_end && is_header_ws(*val_start)) val_start++;
-    while(val_end > val_start && is_header_ws(val_end[-1])) val_end--;
+    while(val_start < val_end && is_header_whitspace(*val_start)) val_start++;
+    while(val_end > val_start && is_header_whitspace(val_end[-1])) val_end--;
 
     size_t name_len = (size_t)(colon - p);
     int is_content_length = name_is(p, name_len, "content-length");
@@ -417,12 +417,12 @@ static enum parse_result parse_headers(
     if(is_transfer_encoding) return PR_BAD; // chunked bodies are unsupported
 
     if(is_content_length) {
-      int duplicate = *have_clen;
+      int duplicate = *have_content_len;
       if(duplicate) return PR_BAD;
 
-      enum parse_result r = parse_content_length(val_start, val_end, clen);
+      enum parse_result r = parse_content_length(val_start, val_end, content_len);
       if(r != PR_OK) return r;
-      *have_clen = 1;
+      *have_content_len = 1;
     }
 
     if(is_connection) {
@@ -442,33 +442,33 @@ static enum parse_result parse_body(
   const uint8_t *buf,
   uint32_t len,
   uint32_t body_off,
-  uint32_t clen,
-  int have_clen,
+  uint32_t content_len,
+  int have_content_len,
   struct req_view *v
 ) {
   uint32_t body_have = len - body_off;
 
   if(v->method == REQ_GET) {
-    int get_has_body = have_clen && clen != 0;
+    int get_has_body = have_content_len && content_len != 0;
     int pipelined_after_get = body_have != 0;
     if(get_has_body || pipelined_after_get) return PR_BAD;
     return PR_OK;
   }
 
-  if(!have_clen) return PR_BAD;
+  if(!have_content_len) return PR_BAD;
 
-  int body_can_never_fit = clen > REQ_BUF_CAP - body_off;
+  int body_can_never_fit = content_len > REQ_BUF_CAP - body_off;
   if(body_can_never_fit) return PR_TOO_BIG;
 
-  int body_still_arriving = body_have < clen; // headers and body came in separate segments
+  int body_still_arriving = body_have < content_len; // headers and body came in separate segments
   if(body_still_arriving) return PR_INCOMPLETE;
 
-  int pipelined_after_post = body_have > clen;
+  int pipelined_after_post = body_have > content_len;
   if(pipelined_after_post) return PR_BAD;
 
   const uint8_t *val;
   uint32_t val_len;
-  int body_not_expected_json = parse_json_value(buf + body_off, clen, &val, &val_len) < 0;
+  int body_not_expected_json = parse_json_value(buf + body_off, content_len, &val, &val_len) < 0;
   if(body_not_expected_json) return PR_BAD;
 
   int value_too_big = val_len > VAL_CAP;
@@ -498,13 +498,13 @@ static enum parse_result parse_request(const uint8_t *buf, uint32_t len, struct 
   enum parse_result r = parse_request_line(buf, line_end, v);
   if(r != PR_OK) return r;
 
-  uint32_t clen = 0;
-  int have_clen = 0;
-  r = parse_headers(headers_start, hend, v, &clen, &have_clen);
+  uint32_t content_len = 0;
+  int have_content_len = 0;
+  r = parse_headers(headers_start, hend, v, &content_len, &have_content_len);
   if(r != PR_OK) return r;
 
   uint32_t body_off = (uint32_t)(hend - buf) + 4;
-  return parse_body(buf, len, body_off, clen, have_clen, v);
+  return parse_body(buf, len, body_off, content_len, have_content_len, v);
 }
 
 static void conn_resp(struct worker *w, struct conn *c, const uint8_t *resp_ptr, uint32_t resp_len) {
@@ -914,8 +914,8 @@ error_uring:
 }
 
 int main() {
-  int result;
-  pthread_t threads[THREADS_LEN-1];
+  // int result;
+  // pthread_t threads[THREADS_LEN-1];
 
   // TODO: signal handling
 
