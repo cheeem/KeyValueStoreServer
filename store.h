@@ -4,6 +4,19 @@
 #include <stdint.h>
 #include <stddef.h>
 
+enum store_op_type { 
+  STORE_GET, 
+  STORE_PUT 
+};
+
+struct store_op {
+  const uint8_t *key;
+  const uint8_t *val;
+  uint32_t val_len;
+  uint32_t key_len; // TODO: 32 -> 8 bit
+  enum store_op_type type; // TODO: encode as 8-bit flag?
+};
+
 struct kv_entry {
   uint64_t hash;
   uint32_t key_off; 
