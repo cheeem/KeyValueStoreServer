@@ -6,17 +6,21 @@
 
 struct kv_entry {
   uint64_t hash;
-  uint32_t key_off, key_len;
-  uint32_t val_off, val_len, val_cap;
+  uint32_t key_off; 
+  uint32_t key_len;
+  uint32_t val_off;
+  uint32_t val_len;
+  uint32_t val_cap;
 };
 
 struct shard {
   struct kv_entry *tab;
+  uint8_t *arena;
+  size_t arena_len;
+  size_t arena_cap;
+  size_t orphaned;
   uint32_t tab_cap;
   uint32_t count;
-  uint8_t *arena;
-  size_t   arena_len, arena_cap;
-  size_t   orphaned;
 };
 
 int store_init(struct shard *s);

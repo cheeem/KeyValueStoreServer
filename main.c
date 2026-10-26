@@ -42,11 +42,11 @@ static const uint8_t RESP_BUF_503[] = "HTTP/1.1 503 Service Unavailable\r\nConte
 #define UD_BITS_GEN 32
 
 #define RESP_GET_HEADERS_CAP 128
-#define KEY_CAP 128
-#define VAL_CAP (RESP_BUF_CAP - RESP_GET_HEADERS_CAP)
 #define RESP_GET_JSON_KEY "\"value\""
 #define RESP_GET_JSON_KEY_LEN (sizeof(RESP_GET_JSON_KEY) - 1)
 #define RESP_GET_JSON_BOILERPLATE_LEN 12
+#define KEY_CAP 128
+#define VAL_CAP (RESP_BUF_CAP - RESP_GET_HEADERS_CAP)
 
 enum worker_status_mask {
   WKR_FATAL             = 1,
@@ -54,14 +54,14 @@ enum worker_status_mask {
   WKR_ACCEPT_ARMED      = (1 << 2),
   WKR_ACCEPT_PAUSED     = (1 << 3),
   WKR_TIMER_ARMED       = (1 << 4),
-  WKR_CLOSE_REMAINING     = (1 << 5)
+  WKR_CLOSE_REMAINING   = (1 << 5)
 };
 
-// enum wal_status_mask {
-//   WAL_BUF_1_ACTIVE      = 1
-//   WAL_FLUSH             = 1 << 1
-//   WAL_RETRY             = 1 << 2
-// };
+enum wal_status_mask {
+  WAL_BUF_ACTIVE_IDX = 1,
+  WAL_FLUSHING       = (1 << 1),
+  WAL_RETRY          = (1 << 2),
+};
 
 enum conn_status_mask { 
   CONN_IN_USE           = 1,
@@ -90,7 +90,7 @@ enum cqe_ops {
 };
 
 enum parse_result { 
-  PR_OK, 
+  PR_OK, // TODO: ideally we have a PR_OK_CLOSE to encode the keep_alive = 0
   PR_INCOMPLETE, 
   PR_BAD, 
   PR_TOO_BIG 
@@ -105,7 +105,7 @@ struct conn {
   const uint8_t* resp_ptr;
   uint32_t req_len;
   uint32_t resp_len;
-  uint32_t sent;
+  uint32_t resp_sent;
   uint32_t gen;
   uint32_t sqe_len;
   int conn_idx;
@@ -113,6 +113,17 @@ struct conn {
   enum conn_state state;
   uint8_t req_buf[REQ_BUF_CAP];
   uint8_t resp_buf[RESP_BUF_CAP];
+};
+
+struct wal {
+  uint8_t* bufs[2];
+  size_t lens[2];
+  size_t offset;
+  size_t flush_len;
+  size_t flush_written;
+  uint32_t flags;
+  uint32_t flush_idx;
+  int fd;
 };
 
 struct worker {
@@ -127,7 +138,8 @@ struct worker {
   uint16_t status;
 };
 
-struct req_view {
+// TODO: struct store_op { key, val, method }:
+struct req_view { // TODO: split up into store_op, keep alive (or whatever else)
   const uint8_t *key;
   const uint8_t *val;
   uint32_t val_len;
@@ -135,6 +147,8 @@ struct req_view {
   enum req_method method;
   int keep_alive; // TODO: bool -> status flag (uint8_t?), enum masks
 };
+
+// TODO: worker.c and conn.c files 
 
 static inline uint64_t ud_from_conn_op(const struct conn* c, uint8_t op) {
   return 
@@ -191,8 +205,8 @@ static int conn_arm_recv(struct worker* w, struct conn* c) {
 static int conn_start_send(struct worker* w, struct conn* c) {
   struct io_uring_sqe* sqe = sqe_get(&w->ring);
   if(sqe == NULL) return -1;
-  const uint8_t* resp_ptr = c->resp_ptr + c->sent;
-  uint32_t resp_len = c->resp_len - c->sent;
+  const uint8_t* resp_ptr = c->resp_ptr + c->resp_sent;
+  uint32_t resp_len = c->resp_len - c->resp_sent;
   io_uring_prep_send(sqe, c->conn_idx, resp_ptr, resp_len, MSG_NOSIGNAL);
   sqe->flags |= IOSQE_FIXED_FILE;
   io_uring_sqe_set_data64(sqe, ud_from_conn_op(c, OP_SEND));
@@ -264,7 +278,6 @@ static int is_json_whitspace(uint8_t ch) {
 // TODO: keep this logic, place new token-based logic in its own .c + .h file
 // TODO; swap #include and compare
 
-// consumes one expected byte at b[*i], advancing *i on success
 static int json_expect_byte(const uint8_t *b, uint32_t *i, uint32_t len, uint8_t want) {
   int out_of_bytes = *i >= len;
   if(out_of_bytes) return -1;
@@ -276,8 +289,6 @@ static int json_expect_byte(const uint8_t *b, uint32_t *i, uint32_t len, uint8_t
   return 0;
 }
 
-// accepts exactly {"value": "<string>"} with optional whitespace.
-// the value stays JSON-escaped; *val points into b.
 static int parse_json_value(const uint8_t *b, uint32_t len, const uint8_t **val, uint32_t *val_len) {
   uint32_t i = 0;
   while(i < len && is_json_whitspace(b[i])) i++;
@@ -300,7 +311,7 @@ static int parse_json_value(const uint8_t *b, uint32_t len, const uint8_t **val,
   uint32_t start = i;
   while(i < len && b[i] != '"') {
     int is_escape = b[i] == '\\';
-    i += is_escape ? 2 : 1;       // an escape consumes the next byte too
+    i += is_escape ? 2 : 1;
   }
 
   int string_unterminated = i >= len;
@@ -320,7 +331,6 @@ static int parse_json_value(const uint8_t *b, uint32_t len, const uint8_t **val,
   return 0;
 }
 
-// "GET /key HTTP/1.1" or "POST /key HTTP/1.0"; fills method, key, and keep_alive default
 static enum parse_result parse_request_line(const uint8_t *p, const uint8_t *end, struct req_view *v) {
   size_t line_len = (size_t)(end - p);
   int is_get = line_len >= 5 && memcmp(p, "GET /", 5) == 0;
@@ -374,11 +384,13 @@ static enum parse_result parse_content_length(const uint8_t *p, const uint8_t *e
   for(; p < end; p++) {
     int not_digit = *p < '0' || *p > '9';
     if(not_digit) return PR_BAD;
+
     len = len * 10 + (*p - '0');
+
+    int too_big = len > REQ_BUF_CAP;
+    if(too_big) return PR_TOO_BIG;
   }
 
-  int too_big = len > REQ_BUF_CAP;
-  if(too_big) return PR_TOO_BIG;
 
   *content_len = len;
   return PR_OK;
@@ -388,7 +400,6 @@ static int is_header_whitspace(uint8_t ch) {
   return ch == ' ' || ch == '\t';
 }
 
-// walks header lines in [p, hend); only Content-Length, Connection, Transfer-Encoding matter
 static enum parse_result parse_headers(
   const uint8_t *p,
   const uint8_t *hend,
@@ -414,7 +425,7 @@ static enum parse_result parse_headers(
     int is_connection = name_is(p, name_len, "connection");
     int is_transfer_encoding = name_is(p, name_len, "transfer-encoding");
 
-    if(is_transfer_encoding) return PR_BAD; // chunked bodies are unsupported
+    if(is_transfer_encoding) return PR_BAD; 
 
     if(is_content_length) {
       int duplicate = *have_content_len;
@@ -450,8 +461,8 @@ static enum parse_result parse_body(
 
   if(v->method == REQ_GET) {
     int get_has_body = have_content_len && content_len != 0;
-    int pipelined_after_get = body_have != 0;
-    if(get_has_body || pipelined_after_get) return PR_BAD;
+    int pipelined = body_have != 0;
+    if(get_has_body || pipelined) return PR_BAD;
     return PR_OK;
   }
 
@@ -460,26 +471,24 @@ static enum parse_result parse_body(
   int body_can_never_fit = content_len > REQ_BUF_CAP - body_off;
   if(body_can_never_fit) return PR_TOO_BIG;
 
-  int body_still_arriving = body_have < content_len; // headers and body came in separate segments
+  int body_still_arriving = body_have < content_len;
   if(body_still_arriving) return PR_INCOMPLETE;
 
-  int pipelined_after_post = body_have > content_len;
-  if(pipelined_after_post) return PR_BAD;
+  int pipelined = body_have > content_len;
+  if(pipelined) return PR_BAD;
 
   const uint8_t *val;
   uint32_t val_len;
   int body_not_expected_json = parse_json_value(buf + body_off, content_len, &val, &val_len) < 0;
   if(body_not_expected_json) return PR_BAD;
 
-  int value_too_big = val_len > VAL_CAP;
-  if(value_too_big) return PR_TOO_BIG;
+  if(val_len > VAL_CAP) return PR_TOO_BIG;
 
   v->val = val;
   v->val_len = val_len;
   return PR_OK;
 }
 
-// key and val in *v point into buf, so buf must stay untouched while v is in use
 static enum parse_result parse_request(const uint8_t *buf, uint32_t len, struct req_view *v) {
   memset(v, 0, sizeof *v);
 
@@ -491,7 +500,7 @@ static enum parse_result parse_request(const uint8_t *buf, uint32_t len, struct 
   }
 
   const uint8_t *line_end = memmem(buf, hend - buf, "\r\n", 2);
-  int no_headers = line_end == NULL; // request line runs right up to the blank line
+  int no_headers = line_end == NULL;
   const uint8_t *headers_start = no_headers ? hend : line_end + 2;
   if(no_headers) line_end = hend;
 
@@ -510,41 +519,38 @@ static enum parse_result parse_request(const uint8_t *buf, uint32_t len, struct 
 static void conn_resp(struct worker *w, struct conn *c, const uint8_t *resp_ptr, uint32_t resp_len) {
   c->resp_ptr = resp_ptr;
   c->resp_len = resp_len;
-  c->sent = 0;
+  c->resp_sent = 0;
 
-  int send_not_queued = conn_start_send(w, c) < 0;
-  if(send_not_queued) conn_start_close(w, c);
+  int result = conn_start_send(w, c);
+  if(result < 0) conn_start_close(w, c);
 }
 
-// error response that also closes the connection once it has been sent
-static void conn_reject(struct worker *w, struct conn *c, const uint8_t *resp_ptr, uint32_t resp_len) {
-  c->status &= ~CONN_KEEP_ALIVE;
-  conn_resp(w, c, resp_ptr, resp_len);
-}
-
-// formats the GET response into c->resp_buf and returns its length; does not send
 static uint32_t conn_fmt_get(struct conn *c, const uint8_t *val, uint32_t val_len) {
-  int header_len = snprintf(
+  const char* header_conn_close = (c->status & CONN_KEEP_ALIVE) ? "" : "Connection: close\r\n";
+
+  int headers_len = snprintf(
     (char *)c->resp_buf,
     RESP_BUF_CAP,
-    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n%s"
     "Content-Length: %u\r\n\r\n{\"value\":\"",
+    header_conn_close,
     val_len + RESP_GET_JSON_BOILERPLATE_LEN
   );
-  assert(header_len > 0);
+  assert(headers_len > 0);
 
-  size_t total_len = (size_t)header_len + val_len + 2;
-  assert(total_len <= RESP_BUF_CAP); // VAL_CAP is what guarantees this
+  size_t total_len = (size_t)headers_len + val_len + 2;
+  assert(total_len <= RESP_BUF_CAP);
 
-  memcpy(c->resp_buf + header_len, val, val_len);
-  memcpy(c->resp_buf + header_len + val_len, "\"}", 2);
+  memcpy(c->resp_buf + headers_len, val, val_len);
+  memcpy(c->resp_buf + headers_len + val_len, "\"}", 2);
   return (uint32_t)total_len;
 }
 
 static void conn_exec_post(struct worker *w, struct conn *c, const struct req_view *v) {
   int store_full = store_put(&w->shard, v->key, v->key_len, v->val, v->val_len) < 0;
   if(store_full) {
-    conn_reject(w, c, RESP_BUF_503, sizeof(RESP_BUF_503)-1);
+    c->status &= ~CONN_KEEP_ALIVE;
+    conn_resp(w, c, RESP_BUF_503, sizeof(RESP_BUF_503)-1);
     return;
   }
 
@@ -561,8 +567,6 @@ static void conn_exec_get(struct worker *w, struct conn *c, const struct req_vie
     return;
   }
 
-  // val points into the store and is only valid until the next store_put,
-  // so it is copied into resp_buf before anything else can run
   uint32_t resp_len = conn_fmt_get(c, val, val_len);
   conn_resp(w, c, c->resp_buf, resp_len);
 }
@@ -585,8 +589,6 @@ static void conn_exec_method(struct worker *w, struct conn *c, const struct req_
 static void conn_req(struct worker *w, struct conn *c, const uint8_t *data, uint32_t len) {
   int request_already_in_flight = c->state != CONN_READING;
   if(request_already_in_flight) {
-    // client sent more bytes before we answered: it is pipelining, which we don't support.
-    // if keep-alive is already cleared, a close-after response is being sent, so ignore them.
     int response_will_not_close = (c->status & CONN_KEEP_ALIVE) != 0;
     if(response_will_not_close) conn_start_close(w, c);
     return;
@@ -594,7 +596,8 @@ static void conn_req(struct worker *w, struct conn *c, const uint8_t *data, uint
 
   int request_would_overflow = len > REQ_BUF_CAP - c->req_len;
   if(request_would_overflow) {
-    conn_reject(w, c, RESP_BUF_413, sizeof(RESP_BUF_413)-1);
+    c->status &= ~CONN_KEEP_ALIVE;
+    conn_resp(w, c, RESP_BUF_413, sizeof(RESP_BUF_413)-1);
     return;
   }
 
@@ -603,22 +606,22 @@ static void conn_req(struct worker *w, struct conn *c, const uint8_t *data, uint
 
   struct req_view v;
   enum parse_result result = parse_request(c->req_buf, c->req_len, &v);
-
-  if(result == PR_INCOMPLETE) return; // wait for the next recv
-
-  if(result == PR_TOO_BIG) {
-    conn_reject(w, c, RESP_BUF_413, sizeof(RESP_BUF_413)-1);
-    return;
+  switch(result) {
+    case(PR_OK): 
+      break;
+    case(PR_INCOMPLETE): 
+      return;
+    case(PR_TOO_BIG): 
+      c->status &= ~CONN_KEEP_ALIVE;
+      conn_resp(w, c, RESP_BUF_413, sizeof(RESP_BUF_413)-1);
+      return;
+    case(PR_BAD):
+      c->status &= ~CONN_KEEP_ALIVE;
+      conn_resp(w, c, RESP_BUF_400, sizeof(RESP_BUF_400)-1);
+      return;
   }
-
-  if(result == PR_BAD) {
-    conn_reject(w, c, RESP_BUF_400, sizeof(RESP_BUF_400)-1);
-    return;
-  }
-
-  int client_wants_close = !v.keep_alive;
-  if(client_wants_close) c->status &= ~CONN_KEEP_ALIVE;
-
+  if(v.keep_alive == 0) c->status &= ~CONN_KEEP_ALIVE;
+  
   conn_exec_method(w, c, &v);
 }
 
@@ -631,7 +634,6 @@ static void worker_recycle_buf(struct worker* w, size_t recv_buf_idx) {
 }
 
 static struct conn* worker_get_conn(struct worker* w, int conn_idx, uint32_t gen) {
-  assert(conn_idx < CONNS_CAP);
   struct conn* c = &w->conns[conn_idx];
   if((c->status & CONN_IN_USE) && (c->gen == gen)) {
     return c;
@@ -681,7 +683,12 @@ static void worker_on_accept(struct worker* w, int res, uint32_t flags) {
 }
 
 static void worker_on_msg(struct worker* w) {
-  // drain inbound queues
+  // for(int i = 0; w->idx != i && i < NUM_THREADS; i++) {
+  //   while(queue_not_empty(w->queues[i])) {
+  //     // ...
+  //
+  //   }
+  // }
   // execute
   // reply?
 }
@@ -706,11 +713,13 @@ static void worker_on_recv(struct worker* w, struct conn* c, int res, uint32_t f
   
   if(c == NULL) return;
   
+  // TODO: check if this should be done first
   if(c->status & CONN_CLOSING) {
     conn_advance_close(w, c);
     return;
   }
 
+  // TODO: check if this should be checked first
   int eof = res == 0;
   int error = res < 0 && res != -ENOBUFS && res != -EINTR;
   if(eof && c->state != CONN_READING) {
@@ -722,12 +731,16 @@ static void worker_on_recv(struct worker* w, struct conn* c, int res, uint32_t f
     return;
   }
 
+  // TODO: check if this should only exist in the main loop
   if((c->status & CONN_RECV_ARMED) == 0) {
     int result = conn_arm_recv(w, c);
     if(result < 0) conn_start_close(w, c);
   }
 
+  // TODO: why call this?
   conn_advance_close(w, c);
+
+  // TODO: if applicable: goto label, worker_recycle_buf
 }
 
 static void worker_on_send(struct worker* w, struct conn* c, int res) {
@@ -747,12 +760,12 @@ static void worker_on_send(struct worker* w, struct conn* c, int res) {
   }
 
   if(res > 0) {
-    c->sent += res;
+    c->resp_sent += res;
   }
 
-  assert(c->sent <= c->resp_len);
-  int response_not_fully_sent = c->sent < c->resp_len;
-  if(response_not_fully_sent) {
+  assert(c->resp_sent <= c->resp_len);
+  int resp_not_fully_sent = c->resp_sent < c->resp_len;
+  if(resp_not_fully_sent) {
     int result = conn_start_send(w, c);
     if(result < 0) conn_start_close(w, c);
     return;
@@ -760,7 +773,7 @@ static void worker_on_send(struct worker* w, struct conn* c, int res) {
 
   c->req_len = 0;
   c->resp_len = 0;
-  c->sent = 0;
+  c->resp_sent = 0;
   c->state = CONN_READING;
 
   if((c->status & CONN_KEEP_ALIVE) == 0) {
@@ -838,7 +851,8 @@ static void* worker_main(void *arg) {
     // if(LOG_IF(result < 0)) { ... }
     // and you attach values to print, so:
     // if(LOG_IF(result < 0, "result", result)) { ... }
-    fprintf(stderr, "register_files_sparse() failed with\nCONNS_CAP: %d\nerror: %s\n", CONNS_CAP, strerror(-result));
+
+    //fprintf(stderr, "register_files_sparse() failed with\nCONNS_CAP: %d\nerror: %s\n", CONNS_CAP, strerror(-result));
     goto error_uring;
   }
 
