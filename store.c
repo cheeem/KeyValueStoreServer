@@ -6,7 +6,7 @@
 #define ARENA_INIT_CAP (1u << 20) // 1 MiB
 
 // http://www.isthe.com/chongo/tech/comp/fnv/
-#define FNV_OFFSET_BASIS 0xcbf29ce484222325ULL
+#define FNV_OFFSET_BASIS 0xcbf29ce484222325ULL 
 #define FNV_PRIME 0x100000001b3ULL
 
 // https://github.com/aappleby/smhasher/blob/master/src/MurmurHash3.cpp

@@ -2,13 +2,14 @@
 #include <unistd.h>
 #include <string.h>
 #include <errno.h>
+#include <sys/socket.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 
 #include "listener.h"
 
 int listener_init(uint16_t port, int backlog) {
-  int result;
+  int result, errno_tmp;
 
   struct sockaddr_in socket_addr_in;
   const struct sockaddr* socket_addr = (const struct sockaddr*)&socket_addr_in;
@@ -22,9 +23,7 @@ int listener_init(uint16_t port, int backlog) {
   if(socket_fd == -1) return -1;
 
   int opt = 1;
-  result = setsockopt(socket_fd, SOL_SOCKET, SO_REUSEPORT, &opt, sizeof(opt));
-  if(result < 0) goto error;
-  result = setsockopt(socket_fd, SOL_SOCKET, SO_REUSEPORT, &opt, sizeof(opt));
+  result = setsockopt(socket_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
   if(result < 0) goto error;
   result = setsockopt(socket_fd, SOL_SOCKET, SO_KEEPALIVE, &opt, sizeof(opt));
   if(result < 0) goto error;
@@ -42,7 +41,7 @@ int listener_init(uint16_t port, int backlog) {
   return socket_fd;
  
   error:
-    int errno_tmp = errno;
+    errno_tmp = errno;
     close(socket_fd);
     errno = errno_tmp;
     return -1;

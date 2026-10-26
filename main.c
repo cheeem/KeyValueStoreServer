@@ -15,14 +15,15 @@
 #include <liburing.h>
 
 #include "listener.h"
-#include "queue.h"
 #include "store.h"
 
-static const uint8_t RESP_BUF_200[] = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
-static const uint8_t RESP_BUF_404[] = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n";
-static const uint8_t RESP_BUF_400[] = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-static const uint8_t RESP_BUF_413[] = "HTTP/1.1 413 Content Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-static const uint8_t RESP_BUF_503[] = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+static const uint8_t RESP_BUF_200_KEEP_ALIVE[] = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+static const uint8_t RESP_BUF_200_CLOSE[] = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+static const uint8_t RESP_BUF_404_KEEP_ALIVE[] = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n";
+static const uint8_t RESP_BUF_404_CLOSE[] = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+static const uint8_t RESP_BUF_400_CLOSE[] = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+static const uint8_t RESP_BUF_413_CLOSE[] = "HTTP/1.1 413 Content Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+static const uint8_t RESP_BUF_503_CLOSE[] = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
 
 #define PORT 8080
 #define THREADS_LEN 1
@@ -38,7 +39,6 @@ static const uint8_t RESP_BUF_503[] = "HTTP/1.1 503 Service Unavailable\r\nConte
 #define RECV_BUF_CAP 4096
 
 #define UD_BITS_OP 8
-#define UD_BITS_SLOT 24
 #define UD_BITS_GEN 32
 
 #define RESP_GET_HEADERS_CAP 128
@@ -133,9 +133,9 @@ struct worker {
   struct io_uring_buf_ring *br;
   uint8_t* bufs;
   uint32_t conns_len;
+  uint32_t idx;
+  uint32_t status;
   int socket_fd;
-  uint16_t idx;
-  uint16_t status;
 };
 
 // TODO: struct store_op { key, val, method }:
@@ -550,11 +550,14 @@ static void conn_exec_post(struct worker *w, struct conn *c, const struct req_vi
   int store_full = store_put(&w->shard, v->key, v->key_len, v->val, v->val_len) < 0;
   if(store_full) {
     c->status &= ~CONN_KEEP_ALIVE;
-    conn_resp(w, c, RESP_BUF_503, sizeof(RESP_BUF_503)-1);
+    conn_resp(w, c, RESP_BUF_503_CLOSE, sizeof(RESP_BUF_503_CLOSE)-1);
     return;
   }
 
-  conn_resp(w, c, RESP_BUF_200, sizeof(RESP_BUF_200)-1);
+  if(c->status & CONN_KEEP_ALIVE) 
+    conn_resp(w, c, RESP_BUF_200_KEEP_ALIVE, sizeof(RESP_BUF_200_KEEP_ALIVE)-1);
+  else 
+    conn_resp(w, c, RESP_BUF_200_CLOSE, sizeof(RESP_BUF_200_CLOSE)-1);
 }
 
 static void conn_exec_get(struct worker *w, struct conn *c, const struct req_view *v) {
@@ -563,27 +566,15 @@ static void conn_exec_get(struct worker *w, struct conn *c, const struct req_vie
 
   int key_missing = store_get(&w->shard, v->key, v->key_len, &val, &val_len) < 0;
   if(key_missing) {
-    conn_resp(w, c, RESP_BUF_404, sizeof(RESP_BUF_404)-1);
+    if(c->status & CONN_KEEP_ALIVE)
+      conn_resp(w, c, RESP_BUF_404_KEEP_ALIVE, sizeof(RESP_BUF_404_KEEP_ALIVE)-1);
+    else
+      conn_resp(w, c, RESP_BUF_404_CLOSE, sizeof(RESP_BUF_404_CLOSE)-1);
     return;
   }
 
   uint32_t resp_len = conn_fmt_get(c, val, val_len);
   conn_resp(w, c, c->resp_buf, resp_len);
-}
-
-static void conn_exec_method(struct worker *w, struct conn *c, const struct req_view *v) {
-  // TODO later:
-  // if(owner_of(v->key, v->key_len, THREADS_LEN) != w->idx) {
-  //    c->state = CONN_WAITING;
-  //    forward(...);
-  //    return;
-  // }
-  if(v->method == REQ_POST) {
-    conn_exec_post(w, c, v);
-    return;
-  }
-
-  conn_exec_get(w, c, v);
 }
 
 static void conn_req(struct worker *w, struct conn *c, const uint8_t *data, uint32_t len) {
@@ -597,7 +588,7 @@ static void conn_req(struct worker *w, struct conn *c, const uint8_t *data, uint
   int request_would_overflow = len > REQ_BUF_CAP - c->req_len;
   if(request_would_overflow) {
     c->status &= ~CONN_KEEP_ALIVE;
-    conn_resp(w, c, RESP_BUF_413, sizeof(RESP_BUF_413)-1);
+    conn_resp(w, c, RESP_BUF_413_CLOSE, sizeof(RESP_BUF_413_CLOSE)-1);
     return;
   }
 
@@ -613,16 +604,19 @@ static void conn_req(struct worker *w, struct conn *c, const uint8_t *data, uint
       return;
     case(PR_TOO_BIG): 
       c->status &= ~CONN_KEEP_ALIVE;
-      conn_resp(w, c, RESP_BUF_413, sizeof(RESP_BUF_413)-1);
+      conn_resp(w, c, RESP_BUF_413_CLOSE, sizeof(RESP_BUF_413_CLOSE)-1);
       return;
     case(PR_BAD):
       c->status &= ~CONN_KEEP_ALIVE;
-      conn_resp(w, c, RESP_BUF_400, sizeof(RESP_BUF_400)-1);
+      conn_resp(w, c, RESP_BUF_400_CLOSE, sizeof(RESP_BUF_400_CLOSE)-1);
       return;
   }
   if(v.keep_alive == 0) c->status &= ~CONN_KEEP_ALIVE;
   
-  conn_exec_method(w, c, &v);
+  switch(v.method) {
+    case(REQ_POST): conn_exec_post(w, c, &v); break;
+    case(REQ_GET): conn_exec_get(w, c, &v); break;
+  }
 }
 
 static void worker_recycle_buf(struct worker* w, size_t recv_buf_idx) {
@@ -634,6 +628,9 @@ static void worker_recycle_buf(struct worker* w, size_t recv_buf_idx) {
 }
 
 static struct conn* worker_get_conn(struct worker* w, int conn_idx, uint32_t gen) {
+  if(conn_idx >= CONNS_CAP) {
+    return NULL;
+  }
   struct conn* c = &w->conns[conn_idx];
   if((c->status & CONN_IN_USE) && (c->gen == gen)) {
     return c;
@@ -680,17 +677,6 @@ static void worker_on_accept(struct worker* w, int res, uint32_t flags) {
       // log error fatal accept
       w->status |= WKR_FATAL;
   }
-}
-
-static void worker_on_msg(struct worker* w) {
-  // for(int i = 0; w->idx != i && i < NUM_THREADS; i++) {
-  //   while(queue_not_empty(w->queues[i])) {
-  //     // ...
-  //
-  //   }
-  // }
-  // execute
-  // reply?
 }
 
 static void worker_on_recv(struct worker* w, struct conn* c, int res, uint32_t flags) {
@@ -804,7 +790,6 @@ static void cqe_handle(struct worker* w, uint64_t ud, int res, uint32_t flags) {
   switch(op) {
     case OP_ACCEPT:     worker_on_accept(w, res, flags);  return;
     case OP_TIMER:      /*worker_on_timer(w);*/           return;
-    case OP_MSG:        worker_on_msg(w);                 return;
     case OP_NONE:                                         return;
   }
   int conn_idx = ud_get_conn_idx(ud);
@@ -826,14 +811,14 @@ static void worker_arm_accept(struct worker* w) {
   w->status |= WKR_ACCEPT_ARMED;
 }
 
-static void* worker_main(void *arg) {
+int main() {
   int result, error;
-
   struct worker w;
-  memset(&w, 0, sizeof(struct worker));
-  w.idx = (uint16_t)(uintptr_t)arg;
-
   struct io_uring_params p;
+
+  memset(&w, 0, sizeof(struct worker));
+  w.idx = 0;
+
   memset(&p, 0, sizeof(struct io_uring_params));
   p.cq_entries = IO_URING_CQE_QUEUE_CAP;
   p.flags = 
@@ -842,7 +827,7 @@ static void* worker_main(void *arg) {
     IORING_SETUP_CQSIZE;
 
   result = io_uring_queue_init_params(IO_URING_SQE_QUEUE_CAP, &w.ring, &p);
-  if(result < 0) return NULL;
+  if(result < 0) return 1;
 
   result = io_uring_register_files_sparse(&w.ring, CONNS_CAP);
   if(result < 0) {
@@ -859,7 +844,7 @@ static void* worker_main(void *arg) {
   w.conns = calloc(CONNS_CAP, sizeof(struct conn));
   if(w.conns == NULL) goto error_uring;
 
-  w.bufs = aligned_alloc(4096, RECV_BUF_POOL_CAP * RECV_BUF_CAP);
+  w.bufs = aligned_alloc(4096, (size_t)RECV_BUF_POOL_CAP * RECV_BUF_CAP);
   if(w.bufs == NULL) goto error_conns;
 
   w.br = io_uring_setup_buf_ring(&w.ring, RECV_BUF_POOL_CAP, RECV_BUF_GROUP, 0, &error);
@@ -885,7 +870,7 @@ static void* worker_main(void *arg) {
     // TODO: throw into own function?
     if(w.status & WKR_CLOSE_REMAINING) {
       w.status &= ~WKR_CLOSE_REMAINING;
-      for(int i = 0; i < CONNS_CAP; i++) {
+      for(uint32_t i = 0; i < CONNS_CAP; i++) {
         if(w.conns[i].status & CONN_IN_USE) {
           conn_advance_close(&w, &w.conns[i]);
         }
@@ -903,8 +888,8 @@ static void* worker_main(void *arg) {
       break;
     }
 
-    unsigned head; 
-    unsigned cqe_len = 0;
+    uint32_t head; 
+    uint32_t cqe_len = 0;
     struct io_uring_cqe *cqe;
     io_uring_for_each_cqe(&w.ring, head, cqe) {
       cqe_handle(&w, cqe->user_data, cqe->res, cqe->flags);
@@ -924,29 +909,5 @@ error_conns:
   free(w.conns);
 error_uring:
   io_uring_queue_exit(&w.ring);
-  return NULL;
-}
-
-int main() {
-  // int result;
-  // pthread_t threads[THREADS_LEN-1];
-
-  // TODO: signal handling
-
-  // for(int i = 0; i < THREADS_LEN-1; i++) {
-  //   result = pthread_create(threads + i, NULL, worker_main, (void*)(uintptr_t)i);
-  //   // temp solution, in the future send a signal or something to set FATAL
-  //   for(int j = i-1; result < 0 && j >= 0; j--) {
-  //     pthread_join(threads[j], NULL);
-  //   }
-  // }
-
-  worker_main((void*)(uintptr_t)0);
-
-  // for(int i = 0; i < THREADS_LEN-1; i++) {
-  //   pthread_join(threads[i], NULL);
-  // }
-
-
-  return 0;
+  return 1;
 }
