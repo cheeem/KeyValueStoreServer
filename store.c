@@ -17,7 +17,7 @@
 #define JUMP_LCG_MULT 2862933555777941757ULL
 
 static uint64_t hash64(const uint8_t* data, size_t data_len) {
-  uint64_t hash = FNV_OFFSET_BASIS; // FNV-1a
+  uint64_t hash = FNV_OFFSET_BASIS;
 
   for(size_t i = 0; i < data_len; i++) {
     hash ^= data[i];
@@ -147,22 +147,22 @@ static int arena_reserve(struct shard* s, size_t extra) {
   return 0;
 }
 
-static int put_existing(struct shard* s, struct kv_entry* e, const uint8_t* val, uint32_t v_len) {
-  int fits_in_place = v_len <= e->val_cap;
+static int put_existing(struct shard* s, struct kv_entry* e, const uint8_t* val, uint32_t val_len) {
+  int fits_in_place = val_len <= e->val_cap;
   if(fits_in_place) {
-    memcpy(s->arena + e->val_off, val, v_len);
-    e->val_len = v_len;
+    memcpy(s->arena + e->val_off, val, val_len);
+    e->val_len = val_len;
     return 0;
   }
 
-  if(arena_reserve(s, v_len) < 0) return -1;
+  if(arena_reserve(s, val_len) < 0) return -1;
 
-  memcpy(s->arena + s->arena_len, val, v_len);
+  memcpy(s->arena + s->arena_len, val, val_len);
   s->orphaned += e->val_cap;
   e->val_off = (uint32_t)s->arena_len;
-  e->val_len = v_len;
-  e->val_cap = v_len;
-  s->arena_len += v_len;
+  e->val_len = val_len;
+  e->val_cap = val_len;
+  s->arena_len += val_len;
   return 0;
 }
 
@@ -173,7 +173,7 @@ static int put_new(
   const uint8_t* key,
   uint32_t key_len,
   const uint8_t* val,
-  uint32_t v_len
+  uint32_t val_len
 ) {
   int load_would_exceed_half = (uint64_t)(s->count + 1) * 2 > s->tab_cap;
   if(load_would_exceed_half) {
@@ -181,25 +181,25 @@ static int put_new(
     e = find(s, hash, key, key_len);
   }
 
-  if(arena_reserve(s, (size_t)key_len + v_len) < 0) return -1;
+  if(arena_reserve(s, (size_t)key_len + val_len) < 0) return -1;
 
   uint8_t* dst = s->arena + s->arena_len;
   memcpy(dst, key, key_len);
-  memcpy(dst + key_len, val, v_len);
+  memcpy(dst + key_len, val, val_len);
 
   e->hash = hash;
   e->key_off = (uint32_t)s->arena_len;
   e->key_len = key_len;
   e->val_off = (uint32_t)s->arena_len + key_len;
-  e->val_len = v_len;
-  e->val_cap = v_len;
+  e->val_len = val_len;
+  e->val_cap = val_len;
 
-  s->arena_len += (size_t)key_len + v_len;
+  s->arena_len += (size_t)key_len + val_len;
   s->count++;
   return 0;
 }
 
-int store_put(struct shard* s, const uint8_t* key, uint32_t key_len, const uint8_t* val, uint32_t v_len) {
+int store_put(struct shard* s, const uint8_t* key, uint32_t key_len, const uint8_t* val, uint32_t val_len) {
   int empty_key = key_len == 0;
   if(empty_key) return -1;
 
@@ -207,12 +207,12 @@ int store_put(struct shard* s, const uint8_t* key, uint32_t key_len, const uint8
   struct kv_entry* e = find(s, hash, key, key_len);
 
   int key_exists = e->key_len != 0;
-  if(key_exists) return put_existing(s, e, val, v_len);
+  if(key_exists) return put_existing(s, e, val, val_len);
 
-  return put_new(s, e, hash, key, key_len, val, v_len);
+  return put_new(s, e, hash, key, key_len, val, val_len);
 }
 
-int store_get(struct shard* s, const uint8_t* key, uint32_t key_len, const uint8_t **val, uint32_t* v_len) {
+int store_get(struct shard* s, const uint8_t* key, uint32_t key_len, const uint8_t **val, uint32_t* val_len) {
   int empty_key = key_len == 0;
   if(empty_key) return -1;
 
@@ -222,6 +222,6 @@ int store_get(struct shard* s, const uint8_t* key, uint32_t key_len, const uint8
   if(key_missing) return -1;
 
   *val = s->arena + e->val_off;
-  *v_len = e->val_len;
+  *val_len = e->val_len;
   return 0;
 }

@@ -147,7 +147,7 @@ static void worker_on_recv(struct worker* w, struct conn* c, int res, uint32_t f
     if(result < 0) conn_start_close(w, c);
   }
 
-  // TODO: why call this?
+  // TODO: check if necessary
   conn_advance_close(w, c);
 
   // TODO: if applicable: goto label, worker_recycle_buf
