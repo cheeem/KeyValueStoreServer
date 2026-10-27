@@ -3,7 +3,7 @@
 #include "store.h"
 
 #define TAB_INIT_CAP 4096
-#define ARENA_INIT_CAP (1u << 20) // 1 MiB
+#define ARENA_INIT_CAP (1024ull * 1024) // 1 MiB
 
 // http://www.isthe.com/chongo/tech/comp/fnv/
 #define FNV_OFFSET_BASIS 0xcbf29ce484222325ULL 
@@ -16,7 +16,7 @@
 // https://arxiv.org/abs/1406.2294
 #define JUMP_LCG_MULT 2862933555777941757ULL
 
-static uint64_t hash64(const uint8_t *data, size_t data_len) {
+static uint64_t hash64(const uint8_t* data, size_t data_len) {
   uint64_t hash = FNV_OFFSET_BASIS; // FNV-1a
 
   for(size_t i = 0; i < data_len; i++) {
@@ -38,7 +38,7 @@ static uint32_t jump_hash(uint64_t hash, int32_t buckets_len) {
 
   while(next < buckets_len) {
     bucket = next;
-    hash = hash * JUMP_LCG_MULT + 1;
+    hash = hash* JUMP_LCG_MULT + 1;
 
     double scale = (double)(1LL << 31) / (double)((hash >> 33) + 1);
     next = (int64_t)((double)(bucket + 1) * scale);
@@ -47,14 +47,14 @@ static uint32_t jump_hash(uint64_t hash, int32_t buckets_len) {
   return (uint32_t)bucket;
 }
 
-uint32_t owner_of(const uint8_t *key, uint32_t key_len, uint32_t shards_len) {
+uint32_t owner_of(const uint8_t* key, uint32_t key_len, uint32_t shards_len) {
   return jump_hash(hash64(key, key_len), (int32_t)shards_len);
 }
 
-int store_init(struct shard *s) {
-  memset(s, 0, sizeof *s);
+int store_init(struct shard* s) {
+  memset(s, 0, sizeof* s);
 
-  s->tab = calloc(TAB_INIT_CAP, sizeof *s->tab);
+  s->tab = calloc(TAB_INIT_CAP, sizeof* s->tab);
   s->arena = malloc(ARENA_INIT_CAP);
 
   int alloc_failed = s->tab == NULL || s->arena == NULL;
@@ -68,18 +68,18 @@ int store_init(struct shard *s) {
   return 0;
 }
 
-void store_free(struct shard *s) {
+void store_free(struct shard* s) {
   free(s->tab);
   free(s->arena);
-  memset(s, 0, sizeof *s);
+  memset(s, 0, sizeof* s);
 }
 
-static struct kv_entry *find(struct shard *s, uint64_t hash, const uint8_t *key, uint32_t key_len) {
+static struct kv_entry* find(struct shard* s, uint64_t hash, const uint8_t* key, uint32_t key_len) {
   uint32_t mask = s->tab_cap - 1;
   uint32_t i = (uint32_t)hash & mask;
 
   while(1) {
-    struct kv_entry *e = &s->tab[i];
+    struct kv_entry* e = &s->tab[i];
 
     int slot_empty = e->key_len == 0;
     if(slot_empty) return e;
@@ -94,18 +94,18 @@ static struct kv_entry *find(struct shard *s, uint64_t hash, const uint8_t *key,
   }
 }
 
-static int tab_grow(struct shard *s) {
+static int tab_grow(struct shard* s) {
   int cannot_double = s->tab_cap > UINT32_MAX / 2;
   if(cannot_double) return -1;
 
-  uint32_t new_cap = s->tab_cap * 2;
+  uint32_t new_cap = s->tab_cap* 2;
   uint32_t new_mask = new_cap - 1;
 
-  struct kv_entry *new_tab = calloc(new_cap, sizeof *new_tab);
+  struct kv_entry* new_tab = calloc(new_cap, sizeof* new_tab);
   if(new_tab == NULL) return -1;
 
   for(uint32_t i = 0; i < s->tab_cap; i++) {
-    const struct kv_entry *e = &s->tab[i];
+    const struct kv_entry* e = &s->tab[i];
 
     int slot_empty = e->key_len == 0;
     if(slot_empty) continue;
@@ -123,7 +123,7 @@ static int tab_grow(struct shard *s) {
   return 0;
 }
 
-static int arena_reserve(struct shard *s, size_t extra) {
+static int arena_reserve(struct shard* s, size_t extra) {
   int offsets_would_overflow = extra > UINT32_MAX - s->arena_len;
   if(offsets_would_overflow) return -1;
 
@@ -139,7 +139,7 @@ static int arena_reserve(struct shard *s, size_t extra) {
   int past_offset_range = new_cap > UINT32_MAX;
   if(past_offset_range) new_cap = UINT32_MAX;
 
-  uint8_t *new_arena = realloc(s->arena, new_cap);
+  uint8_t* new_arena = realloc(s->arena, new_cap);
   if(new_arena == NULL) return -1;
 
   s->arena = new_arena;
@@ -147,7 +147,7 @@ static int arena_reserve(struct shard *s, size_t extra) {
   return 0;
 }
 
-static int put_existing(struct shard *s, struct kv_entry *e, const uint8_t *val, uint32_t v_len) {
+static int put_existing(struct shard* s, struct kv_entry* e, const uint8_t* val, uint32_t v_len) {
   int fits_in_place = v_len <= e->val_cap;
   if(fits_in_place) {
     memcpy(s->arena + e->val_off, val, v_len);
@@ -167,12 +167,12 @@ static int put_existing(struct shard *s, struct kv_entry *e, const uint8_t *val,
 }
 
 static int put_new(
-  struct shard *s,
-  struct kv_entry *e,
+  struct shard* s,
+  struct kv_entry* e,
   uint64_t hash,
-  const uint8_t *key,
+  const uint8_t* key,
   uint32_t key_len,
-  const uint8_t *val,
+  const uint8_t* val,
   uint32_t v_len
 ) {
   int load_would_exceed_half = (uint64_t)(s->count + 1) * 2 > s->tab_cap;
@@ -183,7 +183,7 @@ static int put_new(
 
   if(arena_reserve(s, (size_t)key_len + v_len) < 0) return -1;
 
-  uint8_t *dst = s->arena + s->arena_len;
+  uint8_t* dst = s->arena + s->arena_len;
   memcpy(dst, key, key_len);
   memcpy(dst + key_len, val, v_len);
 
@@ -199,12 +199,12 @@ static int put_new(
   return 0;
 }
 
-int store_put(struct shard *s, const uint8_t *key, uint32_t key_len, const uint8_t *val, uint32_t v_len) {
+int store_put(struct shard* s, const uint8_t* key, uint32_t key_len, const uint8_t* val, uint32_t v_len) {
   int empty_key = key_len == 0;
   if(empty_key) return -1;
 
   uint64_t hash = hash64(key, key_len);
-  struct kv_entry *e = find(s, hash, key, key_len);
+  struct kv_entry* e = find(s, hash, key, key_len);
 
   int key_exists = e->key_len != 0;
   if(key_exists) return put_existing(s, e, val, v_len);
@@ -212,11 +212,11 @@ int store_put(struct shard *s, const uint8_t *key, uint32_t key_len, const uint8
   return put_new(s, e, hash, key, key_len, val, v_len);
 }
 
-int store_get(struct shard *s, const uint8_t *key, uint32_t key_len, const uint8_t **val, uint32_t *v_len) {
+int store_get(struct shard* s, const uint8_t* key, uint32_t key_len, const uint8_t **val, uint32_t* v_len) {
   int empty_key = key_len == 0;
   if(empty_key) return -1;
 
-  struct kv_entry *e = find(s, hash64(key, key_len), key, key_len);
+  struct kv_entry* e = find(s, hash64(key, key_len), key, key_len);
 
   int key_missing = e->key_len == 0;
   if(key_missing) return -1;

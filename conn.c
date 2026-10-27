@@ -10,6 +10,7 @@
 #include "utils.h"
 #include "store.h"
 #include "parse.h"
+#include "wal.h"
 
 static const uint8_t RESP_BUF_200_KEEP_ALIVE[] = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
 static const uint8_t RESP_BUF_200_CLOSE[] = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
@@ -52,7 +53,7 @@ int conn_start_send(struct worker* w, struct conn* c) {
   io_uring_prep_send(sqe, c->conn_idx, resp_ptr, resp_len, MSG_NOSIGNAL);
   sqe->flags |= IOSQE_FIXED_FILE;
   io_uring_sqe_set_data64(sqe, ud_from_conn_type(c, CQE_SEND));
-  c->state = CONN_WRITING;
+  c->status |= CONN_WRITING;
   c->sqe_len++;
   return 0;
 }
@@ -62,7 +63,7 @@ void conn_advance_close(struct worker* w, struct conn* c) {
 
   if(c->sqe_len > 0) {
     if(c->status & CONN_CANCEL_SUBMITTED) return;
-    struct io_uring_sqe *sqe = sqe_get(&w->ring);
+    struct io_uring_sqe* sqe = sqe_get(&w->ring);
     if(sqe == NULL) {
       w->status |= WKR_CLOSE_REMAINING;
       return;
@@ -91,7 +92,7 @@ void conn_start_close(struct worker* w, struct conn* c) {
   conn_advance_close(w, c);
 }
 
-static void conn_resp(struct worker *w, struct conn *c, const uint8_t *resp_ptr, uint32_t resp_len) {
+static void conn_resp(struct worker* w, struct conn* c, const uint8_t* resp_ptr, uint32_t resp_len) {
   c->resp_ptr = resp_ptr;
   c->resp_len = resp_len;
   c->resp_sent = 0;
@@ -100,7 +101,7 @@ static void conn_resp(struct worker *w, struct conn *c, const uint8_t *resp_ptr,
   if(result < 0) conn_start_close(w, c);
 }
 
-static uint32_t conn_fmt_get(struct conn *c, const uint8_t *val, uint32_t val_len) {
+static uint32_t conn_fmt_get(struct conn* c, const uint8_t* val, uint32_t val_len) {
   const char* header_conn_close = (c->status & CONN_KEEP_ALIVE) ? "" : "Connection: close\r\n";
 
   int headers_len = snprintf(
@@ -121,22 +122,47 @@ static uint32_t conn_fmt_get(struct conn *c, const uint8_t *val, uint32_t val_le
   return (uint32_t)total_len;
 }
 
-static void conn_resp_post(struct worker *w, struct conn *c, const struct store_op *op) {
+static void conn_resp_post(struct worker* w, struct conn* c, const struct store_op* op) {
+  // if(log_full(&w->log)) {
+  //   c->status &= ~CONN_KEEP_ALIVE;
+  //   conn_resp(w, c, RESP_BUF_503_CLOSE, sizeof(RESP_BUF_503_CLOSE)-1);
+  //   return;
+  // }
+
+  if(wal_has_room(&w->wal, op) == 0) {
+    c->status &= ~CONN_KEEP_ALIVE;
+    conn_resp(w, c, RESP_BUF_503_CLOSE, sizeof(RESP_BUF_503_CLOSE)-1);
+    return;
+  }
+
   int store_full = store_put(&w->shard, op->key, op->key_len, op->val, op->val_len) < 0;
   if(store_full) {
     c->status &= ~CONN_KEEP_ALIVE;
     conn_resp(w, c, RESP_BUF_503_CLOSE, sizeof(RESP_BUF_503_CLOSE)-1);
     return;
   }
+  
+  int result;
+  //result = log_store_op(&w->log, op);
+  //assert(result == 0);
+  result = wal_append(&w->wal, op);
+  assert(result == 0);
 
   if(c->status & CONN_KEEP_ALIVE) 
     conn_resp(w, c, RESP_BUF_200_KEEP_ALIVE, sizeof(RESP_BUF_200_KEEP_ALIVE)-1);
   else 
     conn_resp(w, c, RESP_BUF_200_CLOSE, sizeof(RESP_BUF_200_CLOSE)-1);
+
 }
 
-static void conn_resp_get(struct worker *w, struct conn *c, const struct store_op *op) {
-  const uint8_t *val;
+static void conn_resp_get(struct worker* w, struct conn* c, const struct store_op* op) {
+  // if(log_full(&w->log)) {
+  //   c->status &= ~CONN_KEEP_ALIVE;
+  //   conn_resp(w, c, RESP_BUF_503_CLOSE, sizeof(RESP_BUF_503_CLOSE)-1);
+  //   return;
+  // }
+
+  const uint8_t* val;
   uint32_t val_len;
 
   int key_missing = store_get(&w->shard, op->key, op->key_len, &val, &val_len) < 0;
@@ -150,11 +176,13 @@ static void conn_resp_get(struct worker *w, struct conn *c, const struct store_o
 
   uint32_t resp_len = conn_fmt_get(c, val, val_len);
   conn_resp(w, c, c->resp_buf, resp_len);
+
+  // int result = log_store_op(&w->log, op);
+  // assert(result == 0);
 }
 
-void conn_req(struct worker *w, struct conn *c, const uint8_t *data, uint32_t len) {
-  int request_already_in_flight = c->state != CONN_READING;
-  if(request_already_in_flight) {
+void conn_req(struct worker* w, struct conn* c, const uint8_t* data, uint32_t len) {
+  if(c->status & CONN_WRITING) {
     int response_will_not_close = (c->status & CONN_KEEP_ALIVE) != 0;
     if(response_will_not_close) conn_start_close(w, c);
     return;
@@ -192,5 +220,9 @@ void conn_req(struct worker *w, struct conn *c, const uint8_t *data, uint32_t le
   switch(op.type) {
     case(STORE_PUT): conn_resp_post(w, c, &op); break;
     case(STORE_GET): conn_resp_get(w, c, &op); break;
+    case(STORE_DEL):
+    default:
+      c->status &= ~CONN_KEEP_ALIVE;
+      conn_resp(w, c, RESP_BUF_400_CLOSE, sizeof(RESP_BUF_400_CLOSE)-1);
   }
 }

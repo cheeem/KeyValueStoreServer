@@ -5,12 +5,10 @@
 
 #include "parse.h"
 #include "conn.h"
+#include "store.h"
 
 #define REQ_GET_JSON_KEY "\"value\""
 #define REQ_GET_JSON_KEY_LEN (sizeof(REQ_GET_JSON_KEY) - 1)
-
-#define KEY_CAP 128
-#define VAL_CAP (RESP_BUF_CAP - RESP_GET_HEADERS_CAP)
 
 static int name_is(const uint8_t *name, size_t name_len, const char *lit) {
   size_t lit_len = strlen(lit);

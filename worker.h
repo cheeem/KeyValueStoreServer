@@ -2,22 +2,36 @@
 #define KVSS_WORKER_H
 
 #include <stdint.h>
+#include <sys/signalfd.h>
+#include <linux/time_types.h>
 #include <liburing.h>
 
 #include "store.h"
-struct conn;
+#include "wal.h"
+
+#define RECV_BUF_GROUP 0
+#define RECV_BUF_POOL_CAP 1024
+#define RECV_BUF_CAP 4096
 
 struct worker {
   struct io_uring ring;
   struct shard shard;
+  struct wal wal;
+  struct __kernel_timespec tick_ts;
+  struct signalfd_siginfo sig_info;
   struct conn *conns;
   struct io_uring_buf_ring *br;
   uint8_t* bufs;
   uint32_t conns_len;
   uint32_t idx;
   uint32_t status;
+  uint32_t write_ticks;
+  uint32_t flush_ticks;
   int socket_fd;
+  int signal_fd;
 };
+
+struct conn;
 
 enum worker_status_mask {
   WKR_FATAL             = 1,
@@ -36,7 +50,9 @@ enum cqe_op_type {
   CQE_CANCEL,
   CQE_CLOSE,
   CQE_TIMER,
-  CQE_MSG
+  CQE_WAL_WRITE,
+  CQE_WAL_FSYNC,
+  CQE_SIGNAL
 };
 
 void* worker_main(void* arg);

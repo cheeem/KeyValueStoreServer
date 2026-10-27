@@ -15,14 +15,9 @@ enum conn_status_mask {
   CONN_KEEP_ALIVE       = (1 << 1),
   CONN_CLOSING          = (1 << 2),
   CONN_RECV_ARMED       = (1 << 3),
-  CONN_CANCEL_SUBMITTED = (1 << 4),
-  CONN_CLOSE_SUBMITTED  = (1 << 5)
-};
-
-enum conn_state { // TODO: merge this into status mask
-  CONN_READING,
-  CONN_WAITING, // awaiting fsync
-  CONN_WRITING
+  CONN_WRITING          = (1 << 4), // 0 = reading, 1 = writing
+  CONN_CANCEL_SUBMITTED = (1 << 5),
+  CONN_CLOSE_SUBMITTED  = (1 << 6),
 };
 
 struct conn {
@@ -34,10 +29,10 @@ struct conn {
   uint32_t sqe_len;
   int conn_idx;
   uint16_t status;
-  enum conn_state state;
   uint8_t req_buf[REQ_BUF_CAP];
   uint8_t resp_buf[RESP_BUF_CAP];
-};
+}; 
+// TODO: consider separate req/resp_buf arrays that are indexed with conn_idx
 
 struct conn* conn_init(struct worker* w, int conn_idx);
 int conn_arm_recv(struct worker* w, struct conn* c);

@@ -2,25 +2,49 @@
 #include <string.h>
 #include <unistd.h>
 #include <assert.h>
+#include <sys/signalfd.h>
+#include <linux/time_types.h>
 #include <liburing.h>
 
 #include "worker.h"
 #include "conn.h"
 #include "utils.h"
 #include "store.h"
+#include "wal.h"
 #include "listener.h"
 
 #define PORT 8080
 #define CONNS_CAP 1024 // must be <= 2^24 to fit in ud bits
 #define IO_URING_SQE_QUEUE_CAP 256
-#define IO_URING_CQE_QUEUE_CAP (CONNS_CAP * 4)
+#define IO_URING_CQE_QUEUE_CAP (CONNS_CAP* 4)
 
-#define RECV_BUF_GROUP 0
-#define RECV_BUF_POOL_CAP 1024
-#define RECV_BUF_CAP 4096
+static void worker_start_close(struct worker* w) {
+  if(w->status & WKR_CLOSING) return;
+  w->status |= WKR_CLOSING;
+
+  if(w->status & WKR_ACCEPT_ARMED) {
+    struct io_uring_sqe* sqe = sqe_get(&w->ring);
+    if(sqe) {
+      io_uring_prep_cancel64(sqe, CQE_ACCEPT, 0);
+      io_uring_sqe_set_data64(sqe, CQE_NONE);
+    }
+  }
+  for(uint32_t i = 0; i < CONNS_CAP; i++) {
+    struct conn* c = &w->conns[i];
+    if((c->status & CONN_IN_USE) == 0) continue;
+
+    if((c->status & CONN_WRITING) == 0) 
+      conn_start_close(w, c);
+    else 
+      c->status &= ~CONN_KEEP_ALIVE; 
+  }
+
+  w->wal.status |= WAL_WRITE_WANTED | WAL_FSYNC_WANTED;
+  wal_pump(w);
+}
 
 static void worker_recycle_buf(struct worker* w, size_t recv_buf_idx) {
-  uint8_t* recv_buf_ptr = w->bufs + recv_buf_idx * RECV_BUF_CAP;
+  uint8_t* recv_buf_ptr = w->bufs + recv_buf_idx* RECV_BUF_CAP;
   int mask = io_uring_buf_ring_mask(RECV_BUF_POOL_CAP);
   int offset = 0;
   io_uring_buf_ring_add(w->br, recv_buf_ptr, RECV_BUF_CAP, recv_buf_idx, mask, offset);
@@ -91,7 +115,7 @@ static void worker_on_recv(struct worker* w, struct conn* c, int res, uint32_t f
   if(buffer_consumed) {
     size_t recv_buf_idx = (size_t)(flags >> IORING_CQE_BUFFER_SHIFT);
     if(conn_not_stale && res > 0 && ((c->status & CONN_CLOSING) == 0)) {
-      uint8_t* recv_buf = w->bufs + recv_buf_idx * RECV_BUF_CAP;
+      uint8_t* recv_buf = w->bufs + recv_buf_idx* RECV_BUF_CAP;
       conn_req(w, c, recv_buf, res);
     }
     worker_recycle_buf(w, recv_buf_idx);
@@ -108,7 +132,7 @@ static void worker_on_recv(struct worker* w, struct conn* c, int res, uint32_t f
   // TODO: check if this should be checked first
   int eof = res == 0;
   int error = res < 0 && res != -ENOBUFS && res != -EINTR;
-  if(eof && c->state != CONN_READING) {
+  if(eof && c->status & CONN_WRITING) {
     c->status &= ~CONN_KEEP_ALIVE;
     return;
   }
@@ -160,7 +184,7 @@ static void worker_on_send(struct worker* w, struct conn* c, int res) {
   c->req_len = 0;
   c->resp_len = 0;
   c->resp_sent = 0;
-  c->state = CONN_READING;
+  c->status &= ~CONN_WRITING;
 
   if((c->status & CONN_KEEP_ALIVE) == 0) {
     conn_start_close(w, c);
@@ -183,23 +207,108 @@ static void worker_on_close(struct worker* w, struct conn* c, int res) {
   c->gen++;
   w->conns_len--;
   w->status &= ~WKR_ACCEPT_PAUSED;
+} 
+
+static void worker_on_timer(struct worker* w) {
+  if(w->status & WKR_CLOSING) {
+    return;
+  }
+
+  w->status &= ~WKR_TIMER_ARMED;
+
+  w->write_ticks++;
+  if(w->write_ticks >= WAL_WRITE_TICKS) {
+    w->write_ticks = 0;
+    w->wal.status |= WAL_WRITE_WANTED;
+  }
+
+  w->flush_ticks++;
+  if(w->flush_ticks >= WAL_FSYNC_TICKS) {
+    w->flush_ticks = 0;
+    w->wal.status |= WAL_FSYNC_WANTED;
+  }
+
+  wal_pump(w);
+}
+
+static void worker_on_wal_write(struct worker* w, int res) {
+  struct wal* wal = &w->wal;
+  
+  if(wal->status & WAL_FATAL) {
+    return;
+  }
+
+  if(res == -EINTR || res == -EAGAIN) {
+    wal_submit_write(w);
+    return;
+  }
+
+  if(res < 0) {
+    wal_fatal(w, res);
+    return;
+  }
+
+  wal->flush_written += (uint32_t)res;
+  int short_write = wal->flush_written < wal->flush_len;
+  if(short_write) {
+    wal_submit_write(w);
+    return;
+  }
+
+  uint32_t flush_idx = (wal->status & WAL_ACTIVE_IDX) ^ 1;
+  wal->file_offset += wal->flush_len;
+  wal->lens[flush_idx] = 0;
+  wal->status &= ~WAL_WRITING;
+  wal->status |= WAL_UNSYNCED;
+  wal_pump(w);
+}
+
+static void worker_on_wal_fsync(struct worker* w, int res) {
+  struct wal* wal = &w->wal;
+
+  if(res < 0) {
+    wal_fatal(w, res);
+    return;
+  }
+
+  wal->status &= ~(WAL_SYNCING | WAL_UNSYNCED);
+  wal_pump(w);
+}
+
+static void worker_on_signal(struct worker* w, int res) {
+  int invalid_siginfo = res != (int)sizeof(struct signalfd_siginfo);
+  if(invalid_siginfo) { 
+    w->status |= WKR_FATAL; 
+    return; 
+  }
+
+  sigset_t set;
+  sigemptyset(&set);
+  sigaddset(&set, SIGINT);
+  sigaddset(&set, SIGTERM);
+  sigprocmask(SIG_UNBLOCK, &set, NULL);
+
+  worker_start_close(w);
 }
 
 static void worker_cqe_handle(struct worker* w, uint64_t ud, int res, uint32_t flags) {
   uint8_t type = ud_get_type(ud);
   switch(type) {
-    case CQE_ACCEPT:     worker_on_accept(w, res, flags);  return;
-    case CQE_TIMER:      /*worker_on_timer(w);*/           return;
-    case CQE_NONE:                                         return;
+    case CQE_ACCEPT:     worker_on_accept(w, res, flags);   return;
+    case CQE_TIMER:      worker_on_timer(w);                return;
+    case CQE_WAL_WRITE:  worker_on_wal_write(w, res);       return;
+    case CQE_WAL_FSYNC:  worker_on_wal_fsync(w, res);       return;
+    case CQE_SIGNAL:     worker_on_signal(w, res);          return;
+    case CQE_NONE:                                          return;
   }
   int conn_idx = ud_get_conn_idx(ud);
   uint32_t gen = ud_get_gen(ud);
   struct conn* c = worker_get_conn(w, conn_idx, gen);
   switch(type) {
-    case CQE_RECV:       worker_on_recv(w, c, res, flags); return;
-    case CQE_SEND:       worker_on_send(w, c, res);        return;
-    case CQE_CANCEL:     worker_on_cancel(w, c);           return;
-    case CQE_CLOSE:      worker_on_close(w, c, res);       return;
+    case CQE_RECV:       worker_on_recv(w, c, res, flags);  return;
+    case CQE_SEND:       worker_on_send(w, c, res);         return;
+    case CQE_CANCEL:     worker_on_cancel(w, c);            return;
+    case CQE_CLOSE:      worker_on_close(w, c, res);        return;
   }
 }
 
@@ -211,6 +320,25 @@ static void worker_arm_accept(struct worker* w) {
   w->status |= WKR_ACCEPT_ARMED;
 }
 
+static void worker_arm_timer(struct worker* w) {
+  struct io_uring_sqe* sqe = sqe_get(&w->ring);
+  if(sqe == NULL) return;
+
+  io_uring_prep_timeout(sqe, &w->tick_ts, 0, 0);
+  io_uring_sqe_set_data64(sqe, CQE_TIMER);
+  w->status |= WKR_TIMER_ARMED;
+}
+
+static void worker_arm_signal(struct worker* w) {
+  struct io_uring_sqe* sqe = sqe_get(&w->ring);
+  if(sqe == NULL) { 
+    w->status |= WKR_FATAL; 
+    return; 
+  }
+  io_uring_prep_read(sqe, w->signal_fd, &w->sig_info, sizeof w->sig_info, 0);
+  io_uring_sqe_set_data64(sqe, CQE_SIGNAL);
+}
+
 void* worker_main(void* arg) {
   int result, error;
   struct worker w;
@@ -218,6 +346,15 @@ void* worker_main(void* arg) {
 
   memset(&w, 0, sizeof(struct worker));
   w.idx = (uint32_t)(uintptr_t)(arg);
+
+  sigset_t set;
+  sigemptyset(&set);
+  sigaddset(&set, SIGINT);
+  sigaddset(&set, SIGTERM);
+  result = sigprocmask(SIG_BLOCK, &set, NULL);
+  if(result < 0) return NULL;
+  w.signal_fd = signalfd(-1, &set, SFD_NONBLOCK | SFD_CLOEXEC);
+  if(w.signal_fd < 0) return NULL;
 
   memset(&p, 0, sizeof(struct io_uring_params));
   p.cq_entries = IO_URING_CQE_QUEUE_CAP;
@@ -227,7 +364,7 @@ void* worker_main(void* arg) {
     IORING_SETUP_CQSIZE;
 
   result = io_uring_queue_init_params(IO_URING_SQE_QUEUE_CAP, &w.ring, &p);
-  if(result < 0) return NULL;
+  if(result < 0) goto error_signal;
 
   result = io_uring_register_files_sparse(&w.ring, CONNS_CAP);
   if(result < 0) {
@@ -244,7 +381,7 @@ void* worker_main(void* arg) {
   w.conns = calloc(CONNS_CAP, sizeof(struct conn));
   if(w.conns == NULL) goto error_uring;
 
-  w.bufs = aligned_alloc(4096, (size_t)RECV_BUF_POOL_CAP * RECV_BUF_CAP);
+  w.bufs = aligned_alloc(4096, (size_t)RECV_BUF_POOL_CAP* RECV_BUF_CAP);
   if(w.bufs == NULL) goto error_conns;
 
   w.br = io_uring_setup_buf_ring(&w.ring, RECV_BUF_POOL_CAP, RECV_BUF_GROUP, 0, &error);
@@ -252,7 +389,7 @@ void* worker_main(void* arg) {
 
   int mask = io_uring_buf_ring_mask(RECV_BUF_POOL_CAP);
   for(size_t i = 0; i < RECV_BUF_POOL_CAP; i++) {
-    uint8_t* buf = w.bufs + i * RECV_BUF_CAP;
+    uint8_t* buf = w.bufs + i* RECV_BUF_CAP;
     io_uring_buf_ring_add(w.br, buf, RECV_BUF_CAP, i, mask, i);
   }
   io_uring_buf_ring_advance(w.br, RECV_BUF_POOL_CAP);
@@ -260,12 +397,25 @@ void* worker_main(void* arg) {
   result = store_init(&w.shard);
   if(result < 0) goto error_br;
 
+  result = wal_init(&w.wal, &w.shard, ".wal", ".");
+  if(result < 0) goto error_store;
+
   w.socket_fd = listener_init(PORT, SOMAXCONN);
-  if(w.socket_fd == -1) goto error_store;
+  if(w.socket_fd == -1) goto error_wal;
+
+  w.tick_ts.tv_sec = 0;
+  w.tick_ts.tv_nsec = TICK_NS;
+  worker_arm_signal(&w);
 
   while(1) {
-    int finished_shutting_down = (w.status & WKR_CLOSING) && (w.conns_len == 0);
-    if(finished_shutting_down || (w.status & WKR_FATAL)) break;
+    int finished_closing = (w.status & WKR_CLOSING) && (w.conns_len == 0) && wal_drained(&w.wal);
+    if(finished_closing || (w.status & WKR_FATAL)) break;
+
+    if((w.status & WKR_TIMER_ARMED) == 0) {
+      worker_arm_timer(&w);
+    }
+
+    wal_pump(&w);
 
     // TODO: throw into own function?
     if(w.status & WKR_CLOSE_REMAINING) {
@@ -290,7 +440,7 @@ void* worker_main(void* arg) {
 
     uint32_t head; 
     uint32_t cqe_len = 0;
-    struct io_uring_cqe *cqe;
+    struct io_uring_cqe* cqe;
     io_uring_for_each_cqe(&w.ring, head, cqe) {
       worker_cqe_handle(&w, cqe->user_data, cqe->res, cqe->flags);
       cqe_len++;
@@ -299,6 +449,8 @@ void* worker_main(void* arg) {
   }
 
   close(w.socket_fd);
+error_wal:
+  wal_close(&w.wal);
 error_store:
   store_free(&w.shard);
 error_br:
@@ -309,6 +461,8 @@ error_conns:
   free(w.conns);
 error_uring:
   io_uring_queue_exit(&w.ring);
+error_signal:
+  close(w.signal_fd);
   return NULL;
 }
 
