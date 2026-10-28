@@ -185,12 +185,11 @@ message queue between it and the thread that owns that key to ask that thread to
 perform the kv store operation on that key, and return results back to the 
 original worker so that worker could format an http response.  
   
-You can 
-see the remnants of this in queue.c/h and the kv store's jump hashing algorithm 
-function, with worker handlers long deleted now. Despite attempts to design 
-this system to work solely on atomics, io_uring wakeups, and through direct 
-pointers into request buffers to avoid memory copies, this approach was not
-chosen for this current implementation of the server. If evenly hashed, keys
+You can see the remnants of this in queue.c/h and the kv store's jump hashing 
+algorithm function, with worker handlers long deleted now. Despite attempts to 
+design this system to work solely on atomics, io_uring wakeups, and through 
+direct pointers into request buffers to avoid memory copies, this approach was 
+not chosen for this current implementation of the server. If evenly hashed, keys
 would have a (WORKER_COUNT-1)/WORKER_COUNT chance of requiring message passing,
 and it was expected that this performance cost may not be justified compared to
 a single threaded implementation and did not justify figuring out all of the 
