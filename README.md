@@ -61,8 +61,6 @@ completion event. If the event returned an old generation for an indexed
 connection struct, the event would be ignored as that connection had aleady been
 closed.
 ## KV Store
-- Copying Directly From the Resp Buffer
-    
 **Design**  
 This server implements a kv store that hashes keys to index into "entries" using
 open addressing with linear probing. The entry table maintains a size double
