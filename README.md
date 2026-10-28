@@ -1,5 +1,5 @@
 # Key Value Store Server
-Author: Jackson Werner  
+Authors: Jackson Werner, Ali Imihy  
   
 ## Concurrency Model
 - io_uring
