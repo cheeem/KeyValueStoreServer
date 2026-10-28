@@ -3,7 +3,6 @@
 #include <unistd.h>
 #include <assert.h>
 #include <sys/signalfd.h>
-#include <linux/time_types.h>
 #include <liburing.h>
 
 #include "worker.h"
@@ -39,7 +38,9 @@ static void worker_start_close(struct worker* w) {
       c->status &= ~CONN_KEEP_ALIVE; 
   }
 
+  w->log.status |= LOG_WRITE_WANTED;
   w->wal.status |= WAL_WRITE_WANTED | WAL_FSYNC_WANTED;
+  log_pump(w);
   wal_pump(w);
 }
 
@@ -210,25 +211,55 @@ static void worker_on_close(struct worker* w, struct conn* c, int res) {
 } 
 
 static void worker_on_timer(struct worker* w) {
-  if(w->status & WKR_CLOSING) {
-    return;
-  }
-
+  log_clock_update(&w->log);
   w->status &= ~WKR_TIMER_ARMED;
 
-  w->write_ticks++;
-  if(w->write_ticks >= WAL_WRITE_TICKS) {
-    w->write_ticks = 0;
+  w->log_write_ticks++;
+  if(w->log_write_ticks >= LOG_WRITE_TICKS) {
+    w->log_write_ticks = 0;
+    w->log.status |= LOG_WRITE_WANTED;
+  }
+
+  w->wal_write_ticks++;
+  if(w->wal_write_ticks >= WAL_WRITE_TICKS) {
+    w->wal_write_ticks = 0;
     w->wal.status |= WAL_WRITE_WANTED;
   }
 
-  w->flush_ticks++;
-  if(w->flush_ticks >= WAL_FSYNC_TICKS) {
-    w->flush_ticks = 0;
+  w->wal_flush_ticks++;
+  if(w->wal_flush_ticks >= WAL_FSYNC_TICKS) {
+    w->wal_flush_ticks = 0;
     w->wal.status |= WAL_FSYNC_WANTED;
   }
 
   wal_pump(w);
+  log_pump(w);
+}
+
+void worker_on_log_write(struct worker* w, int res) {
+  struct log* log = &w->log;
+  uint8_t flush_idx = (log->status & LOG_ACTIVE_IDX) ^ 1;
+
+  if(res == -EINTR || res == -EAGAIN) {
+    log_submit_write(w);
+    return;
+  }
+
+  if(res <= 0) {
+    log_error(&w->log);
+    return;
+  }
+
+  log->flush_written += (uint32_t)res;
+  int short_write = log->flush_written < log->lens[flush_idx];
+  if(short_write) {
+    log_submit_write(w);
+    return;
+  }
+
+  log->lens[flush_idx] = 0;
+  log->flush_written = 0;
+  log->status &= ~LOG_WRITING;
 }
 
 static void worker_on_wal_write(struct worker* w, int res) {
@@ -248,15 +279,15 @@ static void worker_on_wal_write(struct worker* w, int res) {
     return;
   }
 
+  uint8_t flush_idx = (wal->status & WAL_ACTIVE_IDX) ^ 1;  
   wal->flush_written += (uint32_t)res;
-  int short_write = wal->flush_written < wal->flush_len;
+  int short_write = wal->flush_written < wal->lens[flush_idx];
   if(short_write) {
     wal_submit_write(w);
     return;
   }
 
-  uint32_t flush_idx = (wal->status & WAL_ACTIVE_IDX) ^ 1;
-  wal->file_offset += wal->flush_len;
+  wal->file_offset += wal->lens[flush_idx];
   wal->lens[flush_idx] = 0;
   wal->status &= ~WAL_WRITING;
   wal->status |= WAL_UNSYNCED;
@@ -294,21 +325,22 @@ static void worker_on_signal(struct worker* w, int res) {
 static void worker_cqe_handle(struct worker* w, uint64_t ud, int res, uint32_t flags) {
   uint8_t type = ud_get_type(ud);
   switch(type) {
-    case CQE_ACCEPT:     worker_on_accept(w, res, flags);   return;
-    case CQE_TIMER:      worker_on_timer(w);                return;
-    case CQE_WAL_WRITE:  worker_on_wal_write(w, res);       return;
-    case CQE_WAL_FSYNC:  worker_on_wal_fsync(w, res);       return;
-    case CQE_SIGNAL:     worker_on_signal(w, res);          return;
-    case CQE_NONE:                                          return;
+    case CQE_ACCEPT:    worker_on_accept(w, res, flags);  return;
+    case CQE_TIMER:     worker_on_timer(w);               return;
+    case CQE_LOG_WRITE: worker_on_log_write(w, res);      return;
+    case CQE_WAL_WRITE: worker_on_wal_write(w, res);      return;
+    case CQE_WAL_FSYNC: worker_on_wal_fsync(w, res);      return;
+    case CQE_SIGNAL:    worker_on_signal(w, res);         return;
+    case CQE_NONE:                                        return;
   }
   int conn_idx = ud_get_conn_idx(ud);
   uint32_t gen = ud_get_gen(ud);
   struct conn* c = worker_get_conn(w, conn_idx, gen);
   switch(type) {
-    case CQE_RECV:       worker_on_recv(w, c, res, flags);  return;
-    case CQE_SEND:       worker_on_send(w, c, res);         return;
-    case CQE_CANCEL:     worker_on_cancel(w, c);            return;
-    case CQE_CLOSE:      worker_on_close(w, c, res);        return;
+    case CQE_RECV:      worker_on_recv(w, c, res, flags); return;
+    case CQE_SEND:      worker_on_send(w, c, res);        return;
+    case CQE_CANCEL:    worker_on_cancel(w, c);           return;
+    case CQE_CLOSE:     worker_on_close(w, c, res);       return;
   }
 }
 
@@ -347,6 +379,7 @@ void* worker_main(void* arg) {
   memset(&w, 0, sizeof(struct worker));
   w.idx = (uint32_t)(uintptr_t)(arg);
 
+  // TODO: create a helper for this
   sigset_t set;
   sigemptyset(&set);
   sigaddset(&set, SIGINT);
@@ -356,6 +389,7 @@ void* worker_main(void* arg) {
   w.signal_fd = signalfd(-1, &set, SFD_NONBLOCK | SFD_CLOEXEC);
   if(w.signal_fd < 0) return NULL;
 
+  // TODO: create a helper for this
   memset(&p, 0, sizeof(struct io_uring_params));
   p.cq_entries = IO_URING_CQE_QUEUE_CAP;
   p.flags = 
@@ -367,16 +401,7 @@ void* worker_main(void* arg) {
   if(result < 0) goto error_signal;
 
   result = io_uring_register_files_sparse(&w.ring, CONNS_CAP);
-  if(result < 0) {
-    // TODO: formal logging
-    // maybe a macro I could wrap around a conditional statement like:
-    // if(LOG_IF(result < 0)) { ... }
-    // and you attach values to print, so:
-    // if(LOG_IF(result < 0, "result", result)) { ... }
-
-    //fprintf(stderr, "register_files_sparse() failed with\nCONNS_CAP: %d\nerror: %s\n", CONNS_CAP, strerror(-result));
-    goto error_uring;
-  }
+  if(result < 0) goto error_uring;
 
   w.conns = calloc(CONNS_CAP, sizeof(struct conn));
   if(w.conns == NULL) goto error_uring;
@@ -400,15 +425,22 @@ void* worker_main(void* arg) {
   result = wal_init(&w.wal, &w.shard, ".wal", ".");
   if(result < 0) goto error_store;
 
+  result = log_init(&w.log, ".log");
+  if(result < 0) goto error_wal;
+
   w.socket_fd = listener_init(PORT, SOMAXCONN);
-  if(w.socket_fd == -1) goto error_wal;
+  if(w.socket_fd == -1) goto error_log;
 
   w.tick_ts.tv_sec = 0;
   w.tick_ts.tv_nsec = TICK_NS;
   worker_arm_signal(&w);
 
   while(1) {
-    int finished_closing = (w.status & WKR_CLOSING) && (w.conns_len == 0) && wal_drained(&w.wal);
+    int finished_closing = 
+      (w.status & WKR_CLOSING) && 
+      (w.conns_len == 0) && 
+      wal_drained(&w.wal) && 
+      log_drained(&w.log);
     if(finished_closing || (w.status & WKR_FATAL)) break;
 
     if((w.status & WKR_TIMER_ARMED) == 0) {
@@ -449,6 +481,8 @@ void* worker_main(void* arg) {
   }
 
   close(w.socket_fd);
+error_log:
+  log_close(&w.log);
 error_wal:
   wal_close(&w.wal);
 error_store:

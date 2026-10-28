@@ -6,10 +6,13 @@
 #include <errno.h>
 #include <string.h>
 #include <assert.h>
+#include <sys/stat.h>
 #include <liburing.h>
 
 #include "utils.h"
 #include "worker.h"
+#include "store.h"
+#include "wal.h"
 #include "parse.h"
 
 #define WAL_WRITE_BUF_CAP (1024ull * 1024) // 1MB
@@ -21,7 +24,7 @@
 
 static uint32_t crc_table[256];
 
-void crc32c_init(void) {
+static void crc32c_init(void) {
   for(uint32_t i = 0; i < 256; i++) {
     uint32_t c = i;
     for(int k = 0; k < 8; k++) {
@@ -39,13 +42,8 @@ static uint32_t crc32c(const uint8_t* p, size_t len) {
   return ~c;
 }
 
-static int wal_busy(const struct wal* wal) {
-  return (wal->status & (WAL_WRITING | WAL_SYNCING)) != 0;
-}
-
 int wal_has_room(const struct wal* wal, const struct store_op* op) {
-  int failed = (wal->status & WAL_FATAL) != 0;
-  if(failed) return 0;
+  if(wal->status & WAL_FATAL) return 0;
 
   uint32_t idx = wal->status & WAL_ACTIVE_IDX;
   size_t record_len = WAL_HEADER_LEN + op->key_len + op->val_len;
@@ -83,7 +81,7 @@ int wal_append(struct wal* wal, const struct store_op* op) {
   return 0;
 }
 
-int wal_replay(int fd, struct shard* shard, uint64_t* replay_offset) {
+static int wal_replay(int fd, struct shard* shard, uint64_t* replay_offset) {
   *replay_offset = 0;
 
   uint8_t* buf = malloc(WAL_READ_BUF_CAP);
@@ -175,7 +173,7 @@ int wal_replay(int fd, struct shard* shard, uint64_t* replay_offset) {
   return failed ? -1 : 0;
 }
 
-void wal_close_nosync(struct wal* wal) {
+static void wal_free(struct wal* wal) {
   if(wal->fd >= 0) close(wal->fd);
   free(wal->bufs[0]);
   free(wal->bufs[1]);
@@ -184,16 +182,19 @@ void wal_close_nosync(struct wal* wal) {
 }
 
 int wal_init(struct wal* wal, struct shard* shard, const char* path, const char* dir_path) {
+  int result;
   memset(wal, 0, sizeof(struct wal));
   wal->fd = -1;
   crc32c_init();
 
   int created = access(path, F_OK) != 0;
-  wal->fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+  int flags = O_RDWR | O_CREAT | O_CLOEXEC;
+  int mode = S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH;
+  wal->fd = open(path, flags, mode);
   if(wal->fd < 0) goto error;
 
   uint64_t replay_offset;
-  int result = wal_replay(wal->fd, shard, &replay_offset);
+  result = wal_replay(wal->fd, shard, &replay_offset);
   if(result < 0) goto error;
 
   result = ftruncate(wal->fd, (off_t)replay_offset);
@@ -214,43 +215,45 @@ int wal_init(struct wal* wal, struct shard* shard, const char* path, const char*
   wal->file_offset = replay_offset;
   wal->alloc_len = replay_offset + WAL_PREALLOC_LEN;
 
-  for(int i = 0; i < 2; i++) {
-    wal->bufs[i] = aligned_alloc(4096, WAL_WRITE_BUF_CAP);
-    if(wal->bufs[i] == NULL) goto error;
-  }
+  wal->bufs[0] = aligned_alloc(4096, WAL_WRITE_BUF_CAP);
+  if(wal->bufs[0] == NULL) goto error;
+  wal->bufs[1] = aligned_alloc(4096, WAL_WRITE_BUF_CAP);
+  if(wal->bufs[1] == NULL) goto error;
   return 0;
 
 error:
-  wal_close_nosync(wal);
+  wal_free(wal);
   return -1;
 }
 
 void wal_close(struct wal* wal) {
-  int failed = (wal->status & WAL_FATAL) != 0;
-  int busy = wal_busy(wal);
   uint32_t idx = wal->status & WAL_ACTIVE_IDX;
 
-  if(!failed && !busy && wal->lens[idx] > 0) {
-    const uint8_t* ptr = wal->bufs[idx];
-    size_t remaining = wal->lens[idx];
+  if((wal->status & (WAL_FATAL | WAL_WRITING | WAL_SYNCING)) == 0 && wal->lens[idx] > 0) {
+    const uint8_t* buf = wal->bufs[idx];
+    size_t len = wal->lens[idx];
     uint64_t offset = wal->file_offset;
 
-    while(remaining > 0) {
-      ssize_t bytes = pwrite(wal->fd, ptr, remaining, (off_t)offset);
+    while(len > 0) {
+      ssize_t bytes = pwrite(wal->fd, buf, len, (off_t)offset);
       if(bytes < 0 && errno == EINTR) continue;
       if(bytes <= 0) break;
-      ptr += bytes;
-      remaining -= (size_t)bytes;
+      buf += bytes;
+      len -= (size_t)bytes;
       offset += (uint64_t)bytes;
     }
 
-    if(remaining == 0) {
+    if(len == 0) {
       fdatasync(wal->fd);
       wal->lens[idx] = 0;
     }
   }
 
-  wal_close_nosync(wal);
+  if(wal->status & WAL_UNSYNCED) {
+    fdatasync(wal->fd);
+  }
+
+  wal_free(wal);
 }
 
 void wal_fatal(struct worker* w, int res) {
@@ -274,7 +277,7 @@ void wal_submit_write(struct worker* w) {
 
   uint32_t flush_idx = (wal->status & WAL_ACTIVE_IDX) ^ 1;
   uint8_t* buf = wal->bufs[flush_idx] + wal->flush_written;
-  uint32_t len = wal->flush_len - wal->flush_written;
+  uint32_t len = wal->lens[flush_idx] - wal->flush_written;
   uint64_t offset = wal->file_offset + wal->flush_written;
 
   io_uring_prep_write(sqe, wal->fd, buf, len, offset);
@@ -299,25 +302,28 @@ static void wal_submit_fsync(struct worker* w) {
 void wal_pump(struct worker* w) {
   struct wal* wal = &w->wal;
 
-  int failed = (wal->status & WAL_FATAL) != 0;
-  if(failed) return;
+  if(wal->status & WAL_FATAL) return;
 
-  if(wal_busy(wal)) {
-    int retry = (wal->status & WAL_RETRY) != 0;
-    if(!retry) return;
+  if(wal->status & WAL_SYNCING) {
+    if(wal->status & WAL_RETRY) {
+      wal_submit_fsync(w);
+    }
+    return;
+  }
 
-    if(wal->status & WAL_WRITING) wal_submit_write(w);
-    else wal_submit_fsync(w);
+  if(wal->status & WAL_WRITING) {
+    if(wal->status & WAL_RETRY) {
+      wal_submit_write(w);
+    }
     return;
   }
 
   uint32_t idx = wal->status & WAL_ACTIVE_IDX;
   uint32_t len = wal->lens[idx];
   int has_data = len > 0;
-  int write_wanted = (wal->status & WAL_WRITE_WANTED) != 0;
   int over_half_full = len > WAL_WRITE_BUF_CAP / 2;
 
-  if(has_data && (write_wanted || over_half_full)) {
+  if(has_data && ((wal->status & WAL_WRITE_WANTED) || over_half_full)) {
     int needs_more_space = wal->file_offset + len > wal->alloc_len;
     if(needs_more_space) {
       int result = fallocate(wal->fd, 0, (off_t)wal->alloc_len, (off_t)WAL_PREALLOC_LEN);
@@ -329,9 +335,8 @@ void wal_pump(struct worker* w) {
     }
 
     wal->status &= ~WAL_WRITE_WANTED;
-    wal->flush_len = len;
-    wal->flush_written = 0;
     wal->status ^= WAL_ACTIVE_IDX;
+    wal->flush_written = 0;
     wal_submit_write(w);
     return;
   }
@@ -347,12 +352,8 @@ void wal_pump(struct worker* w) {
 }
 
 int wal_drained(const struct wal* wal) {
-  int failed = (wal->status & WAL_FATAL) != 0;
-  if(failed) return 1;
-
-  int in_flight_or_unsynced = (wal->status & (WAL_WRITING | WAL_SYNCING | WAL_UNSYNCED)) != 0;
-  if(in_flight_or_unsynced) return 0;
-
+  if(wal->status & WAL_FATAL) return 1;
+  if(wal->status & (WAL_WRITING | WAL_SYNCING | WAL_UNSYNCED)) return 0;
   uint32_t idx = wal->status & WAL_ACTIVE_IDX;
   return wal->lens[idx] == 0;
 }

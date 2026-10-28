@@ -4,10 +4,6 @@
 #include <stdint.h>
 #include <stddef.h>
 
-#define WAL_WRITE_TICKS 1
-#define WAL_FSYNC_TICKS 20
-#define TICK_NS (5 * 1000 * 1000)
-
 enum wal_status_mask {
   WAL_ACTIVE_IDX   = 1,
   WAL_WRITING      = (1 << 1),
@@ -22,7 +18,6 @@ enum wal_status_mask {
 struct wal {
   uint8_t* bufs[2];
   uint32_t lens[2];
-  uint32_t flush_len;
   uint32_t flush_written;
   uint32_t status;
   uint64_t file_offset;

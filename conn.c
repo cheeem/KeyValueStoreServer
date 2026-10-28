@@ -123,12 +123,6 @@ static uint32_t conn_fmt_get(struct conn* c, const uint8_t* val, uint32_t val_le
 }
 
 static void conn_resp_post(struct worker* w, struct conn* c, const struct store_op* op) {
-  // if(log_full(&w->log)) {
-  //   c->status &= ~CONN_KEEP_ALIVE;
-  //   conn_resp(w, c, RESP_BUF_503_CLOSE, sizeof(RESP_BUF_503_CLOSE)-1);
-  //   return;
-  // }
-
   if(wal_has_room(&w->wal, op) == 0) {
     c->status &= ~CONN_KEEP_ALIVE;
     conn_resp(w, c, RESP_BUF_503_CLOSE, sizeof(RESP_BUF_503_CLOSE)-1);
@@ -142,10 +136,8 @@ static void conn_resp_post(struct worker* w, struct conn* c, const struct store_
     return;
   }
   
-  int result;
-  //result = log_store_op(&w->log, op);
-  //assert(result == 0);
-  result = wal_append(&w->wal, op);
+  log_append_store_op(&w->log, op);
+  int result = wal_append(&w->wal, op);
   assert(result == 0);
 
   if(c->status & CONN_KEEP_ALIVE) 
@@ -156,12 +148,6 @@ static void conn_resp_post(struct worker* w, struct conn* c, const struct store_
 }
 
 static void conn_resp_get(struct worker* w, struct conn* c, const struct store_op* op) {
-  // if(log_full(&w->log)) {
-  //   c->status &= ~CONN_KEEP_ALIVE;
-  //   conn_resp(w, c, RESP_BUF_503_CLOSE, sizeof(RESP_BUF_503_CLOSE)-1);
-  //   return;
-  // }
-
   const uint8_t* val;
   uint32_t val_len;
 
@@ -177,8 +163,7 @@ static void conn_resp_get(struct worker* w, struct conn* c, const struct store_o
   uint32_t resp_len = conn_fmt_get(c, val, val_len);
   conn_resp(w, c, c->resp_buf, resp_len);
 
-  // int result = log_store_op(&w->log, op);
-  // assert(result == 0);
+  log_append_store_op(&w->log, op);
 }
 
 void conn_req(struct worker* w, struct conn* c, const uint8_t* data, uint32_t len) {

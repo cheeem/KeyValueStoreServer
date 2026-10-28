@@ -8,15 +8,22 @@
 
 #include "store.h"
 #include "wal.h"
+#include "log.h"
 
 #define RECV_BUF_GROUP 0
 #define RECV_BUF_POOL_CAP 1024
 #define RECV_BUF_CAP 4096
 
+#define LOG_WRITE_TICKS 20
+#define WAL_WRITE_TICKS 1
+#define WAL_FSYNC_TICKS 20
+#define TICK_NS (5 * 1000 * 1000)
+
 struct worker {
   struct io_uring ring;
   struct shard shard;
   struct wal wal;
+  struct log log;
   struct __kernel_timespec tick_ts;
   struct signalfd_siginfo sig_info;
   struct conn *conns;
@@ -25,10 +32,11 @@ struct worker {
   uint32_t conns_len;
   uint32_t idx;
   uint32_t status;
-  uint32_t write_ticks;
-  uint32_t flush_ticks;
   int socket_fd;
   int signal_fd;
+  uint16_t log_write_ticks;
+  uint16_t wal_write_ticks;
+  uint16_t wal_flush_ticks;
 };
 
 struct conn;
@@ -50,6 +58,7 @@ enum cqe_op_type {
   CQE_CANCEL,
   CQE_CLOSE,
   CQE_TIMER,
+  CQE_LOG_WRITE,
   CQE_WAL_WRITE,
   CQE_WAL_FSYNC,
   CQE_SIGNAL
