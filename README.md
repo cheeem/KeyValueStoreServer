@@ -136,7 +136,7 @@ string for that timestamp outside of the critical path of connections' requests
 and responses.  
   
 ## Project Assumptions
-**Kernel Version 6.14+, io_uring Support, liburing Version 2.4+**
+**Kernel Version 6.14+, io_uring Support, liburing Version 2.4+**  
 It is assumed this server is running on or containerized for linux kernel
 version 6.14+. It also assumes with io_uring is not disabled. This is often done 
 for security reasons as past io_uring releases have included various security 
