@@ -42,21 +42,21 @@ static uint32_t crc32c(const uint8_t* p, size_t len) {
   return ~c;
 }
 
-int wal_has_room(const struct wal* wal, const struct store_op* op) {
+int wal_has_room(const struct wal* wal, uint8_t key_len, uint32_t val_len) {
   if(wal->status & WAL_FATAL) return 0;
 
   uint32_t idx = wal->status & WAL_ACTIVE_IDX;
-  size_t record_len = WAL_HEADER_LEN + op->key_len + op->val_len;
+  size_t record_len = WAL_HEADER_LEN + key_len + val_len;
   return record_len <= WAL_WRITE_BUF_CAP - wal->lens[idx];
 }
 
-int wal_append(struct wal* wal, const struct store_op* op) {
-  assert(op->type == STORE_PUT || op->type == STORE_DEL);
-  assert(op->key_len != 0 && op->key_len <= KEY_CAP && op->val_len <= VAL_CAP);
+int wal_append(struct wal* wal, enum store_op op, const uint8_t* key, uint8_t key_len, const uint8_t* val, uint32_t val_len) {
+  assert(op == STORE_PUT || op == STORE_DEL);
+  assert(key_len != 0 && key_len <= KEY_CAP && val_len <= VAL_CAP);
 
   uint32_t idx = wal->status & WAL_ACTIVE_IDX;
   size_t len = wal->lens[idx];
-  size_t record_len = WAL_HEADER_LEN + op->key_len + op->val_len;
+  size_t record_len = WAL_HEADER_LEN + key_len + val_len;
 
   int buffer_full = record_len > WAL_WRITE_BUF_CAP - len;
   if(buffer_full) return -1;
@@ -64,15 +64,15 @@ int wal_append(struct wal* wal, const struct store_op* op) {
   uint8_t* ptr0 = wal->bufs[idx] + len;
   uint8_t* ptr = ptr0 + WAL_CRC_LEN;
 
-  memcpy(ptr, &op->type, sizeof(op->type));
-  ptr += sizeof(op->type);
-  memcpy(ptr, &op->key_len, sizeof(op->key_len));
-  ptr += sizeof(op->key_len);
-  memcpy(ptr, &op->val_len, sizeof(op->val_len));
-  ptr += sizeof(op->val_len);
-  memcpy(ptr, op->key, op->key_len);
-  ptr += op->key_len;
-  if(op->val_len > 0) memcpy(ptr, op->val, op->val_len);
+  memcpy(ptr, &op, sizeof(op));
+  ptr += sizeof(op);
+  memcpy(ptr, &key_len, sizeof(key_len));
+  ptr += sizeof(key_len);
+  memcpy(ptr, &val_len, sizeof(val_len));
+  ptr += sizeof(val_len);
+  memcpy(ptr, key, key_len);
+  ptr += key_len;
+  if(val_len > 0) memcpy(ptr, val, val_len);
 
   uint32_t crc = crc32c(ptr0 + WAL_CRC_LEN, record_len - WAL_CRC_LEN);
   memcpy(ptr0, &crc, sizeof(crc));
@@ -101,27 +101,29 @@ static int wal_replay(int fd, struct shard* shard, uint64_t* replay_offset) {
 
       const uint8_t* ptr0 = buf + idx;
       const uint8_t* ptr = ptr0;
-      struct store_op op;
       uint32_t crc_stored;
+      enum store_op op;
+      uint8_t key_len;
+      uint32_t val_len;
 
       memcpy(&crc_stored, ptr, sizeof(crc_stored));
       ptr += sizeof(crc_stored);
-      memcpy(&op.type, ptr, sizeof(op.type));
-      ptr += sizeof(op.type);
-      memcpy(&op.key_len, ptr, sizeof(op.key_len));
-      ptr += sizeof(op.key_len);
-      memcpy(&op.val_len, ptr, sizeof(op.val_len));
-      ptr += sizeof(op.val_len);
+      memcpy(&op, ptr, sizeof(op));
+      ptr += sizeof(op);
+      memcpy(&key_len, ptr, sizeof(key_len));
+      ptr += sizeof(key_len);
+      memcpy(&val_len, ptr, sizeof(val_len));
+      ptr += sizeof(val_len);
 
-      int invalid_type = op.type != STORE_PUT && op.type != STORE_DEL;
-      int invalid_lengths = op.key_len == 0 || op.key_len > KEY_CAP || op.val_len > VAL_CAP;
-      int invalid_del = op.type == STORE_DEL && op.val_len != 0;
+      int invalid_type = op != STORE_PUT && op != STORE_DEL;
+      int invalid_lengths = key_len == 0 || key_len > KEY_CAP || val_len > VAL_CAP;
+      int invalid_del = op == STORE_DEL && val_len != 0;
       if(invalid_type || invalid_lengths || invalid_del) {
         invalid_tail = 1;
         break;
       }
 
-      size_t record_len = WAL_HEADER_LEN + op.key_len + op.val_len;
+      size_t record_len = WAL_HEADER_LEN + key_len + val_len;
       int record_incomplete = remaining < record_len;
       if(record_incomplete) break;
 
@@ -132,11 +134,11 @@ static int wal_replay(int fd, struct shard* shard, uint64_t* replay_offset) {
         break;
       }
 
-      op.key = ptr;
-      op.val = ptr + op.key_len;
+      const uint8_t* key = ptr;
+      const uint8_t* val = ptr + key_len;
 
-      if(op.type == STORE_PUT) {
-        int put_failed = store_put(shard, op.key, op.key_len, op.val, op.val_len) < 0;
+      if(op == STORE_PUT) {
+        int put_failed = store_put(shard, key, key_len, val, val_len) < 0;
         if(put_failed) {
           failed = 1;
           break;

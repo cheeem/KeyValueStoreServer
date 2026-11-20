@@ -32,54 +32,35 @@ static uint64_t hash64(const uint8_t* data, size_t data_len) {
   return hash;
 }
 
-static uint32_t jump_hash(uint64_t hash, int32_t buckets_len) {
-  int64_t bucket = -1;
-  int64_t next = 0;
-
-  while(next < buckets_len) {
-    bucket = next;
-    hash = hash* JUMP_LCG_MULT + 1;
-
-    double scale = (double)(1LL << 31) / (double)((hash >> 33) + 1);
-    next = (int64_t)((double)(bucket + 1) * scale);
-  }
-
-  return (uint32_t)bucket;
-}
-
-uint32_t owner_of(const uint8_t* key, uint32_t key_len, uint32_t shards_len) {
-  return jump_hash(hash64(key, key_len), (int32_t)shards_len);
-}
-
 int store_init(struct shard* s) {
   memset(s, 0, sizeof* s);
 
-  s->tab = calloc(TAB_INIT_CAP, sizeof* s->tab);
+  s->table = calloc(TAB_INIT_CAP, sizeof* s->table);
   s->arena = malloc(ARENA_INIT_CAP);
 
-  int alloc_failed = s->tab == NULL || s->arena == NULL;
+  int alloc_failed = s->table == NULL || s->arena == NULL;
   if(alloc_failed) {
     store_free(s);
     return -1;
   }
 
-  s->tab_cap = TAB_INIT_CAP;
+  s->table_cap = TAB_INIT_CAP;
   s->arena_cap = ARENA_INIT_CAP;
   return 0;
 }
 
 void store_free(struct shard* s) {
-  free(s->tab);
+  free(s->table);
   free(s->arena);
   memset(s, 0, sizeof* s);
 }
 
 static struct kv_entry* find(struct shard* s, uint64_t hash, const uint8_t* key, uint32_t key_len) {
-  uint32_t mask = s->tab_cap - 1;
+  uint32_t mask = s->table_cap - 1;
   uint32_t i = (uint32_t)hash & mask;
 
   while(1) {
-    struct kv_entry* e = &s->tab[i];
+    struct kv_entry* e = &s->table[i];
 
     int slot_empty = e->key_len == 0;
     if(slot_empty) return e;
@@ -94,32 +75,32 @@ static struct kv_entry* find(struct shard* s, uint64_t hash, const uint8_t* key,
   }
 }
 
-static int tab_grow(struct shard* s) {
-  int cannot_double = s->tab_cap > UINT32_MAX / 2;
+static int table_grow(struct shard* s) {
+  int cannot_double = s->table_cap > UINT32_MAX / 2;
   if(cannot_double) return -1;
 
-  uint32_t new_cap = s->tab_cap* 2;
+  uint32_t new_cap = s->table_cap* 2;
   uint32_t new_mask = new_cap - 1;
 
-  struct kv_entry* new_tab = calloc(new_cap, sizeof* new_tab);
-  if(new_tab == NULL) return -1;
+  struct kv_entry* new_table = calloc(new_cap, sizeof* new_table);
+  if(new_table == NULL) return -1;
 
-  for(uint32_t i = 0; i < s->tab_cap; i++) {
-    const struct kv_entry* e = &s->tab[i];
+  for(uint32_t i = 0; i < s->table_cap; i++) {
+    const struct kv_entry* e = &s->table[i];
 
     int slot_empty = e->key_len == 0;
     if(slot_empty) continue;
 
     uint32_t j = (uint32_t)e->hash & new_mask;
-    while(new_tab[j].key_len != 0) {
+    while(new_table[j].key_len != 0) {
       j = (j + 1) & new_mask;
     }
-    new_tab[j] = *e;
+    new_table[j] = *e;
   }
 
-  free(s->tab);
-  s->tab = new_tab;
-  s->tab_cap = new_cap;
+  free(s->table);
+  s->table = new_table;
+  s->table_cap = new_cap;
   return 0;
 }
 
@@ -148,14 +129,15 @@ static int arena_reserve(struct shard* s, size_t extra) {
 }
 
 static int put_existing(struct shard* s, struct kv_entry* e, const uint8_t* val, uint32_t val_len) {
-  int fits_in_place = val_len <= e->val_cap;
-  if(fits_in_place) {
+  int fits_in_prev = val_len <= e->val_cap;
+  if(fits_in_prev) {
     memcpy(s->arena + e->val_off, val, val_len);
     e->val_len = val_len;
     return 0;
   }
 
-  if(arena_reserve(s, val_len) < 0) return -1;
+  int result = arena_reserve(s, val_len);
+  if(result < 0) return -1;
 
   memcpy(s->arena + s->arena_len, val, val_len);
   s->orphaned += e->val_cap;
@@ -175,13 +157,16 @@ static int put_new(
   const uint8_t* val,
   uint32_t val_len
 ) {
-  int load_would_exceed_half = (uint64_t)(s->count + 1) * 2 > s->tab_cap;
+  int result;
+  int load_would_exceed_half = (uint64_t)(s->table_len + 1) * 2 > s->table_cap;
   if(load_would_exceed_half) {
-    if(tab_grow(s) < 0) return -1;
+    result = table_grow(s);
+    if(result < 0) return -1;
     e = find(s, hash, key, key_len);
   }
 
-  if(arena_reserve(s, (size_t)key_len + val_len) < 0) return -1;
+  result = arena_reserve(s, (size_t)key_len + val_len);
+  if(result < 0) return -1;
 
   uint8_t* dst = s->arena + s->arena_len;
   memcpy(dst, key, key_len);
@@ -195,7 +180,7 @@ static int put_new(
   e->val_cap = val_len;
 
   s->arena_len += (size_t)key_len + val_len;
-  s->count++;
+  s->table_len++;
   return 0;
 }
 

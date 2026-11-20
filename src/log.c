@@ -50,13 +50,13 @@ static size_t serialize_u32(uint8_t* out, uint32_t n) {
   return len;
 }
 
-int log_append_store_op(struct log* log, const struct store_op* op) {
+int log_append_store_op(struct log* log, enum store_op op, const uint8_t* key, uint8_t key_len, uint32_t val_len) {
   uint32_t idx = log->status & LOG_ACTIVE_IDX;
   size_t len = log->lens[idx];
   size_t max_len = 
       LOG_TIMESTAMP_LEN +
       LOG_STORE_OP_TYPE_STRING_LEN + 
-      op->key_len + 
+      key_len + 
       LOG_STORE_OP_VAL_LEN_STRING_LEN + 
       LOG_STORE_OP_STRING_WHITESPACE_LEN;
 
@@ -70,15 +70,15 @@ int log_append_store_op(struct log* log, const struct store_op* op) {
   ptr += LOG_TIMESTAMP_LEN;
   *ptr = ' ';
   ptr++;
-  memcpy(ptr, LOG_STORE_OP_TYPE_STRINGS[op->type], LOG_STORE_OP_TYPE_STRING_LEN);
+  memcpy(ptr, LOG_STORE_OP_TYPE_STRINGS[op], LOG_STORE_OP_TYPE_STRING_LEN);
   ptr += LOG_STORE_OP_TYPE_STRING_LEN;
   *ptr = ' ';
   ptr++;
-  memcpy(ptr, op->key, op->key_len);
-  ptr += op->key_len;
+  memcpy(ptr, key, key_len);
+  ptr += key_len;
   *ptr = ' ';
   ptr++;
-  ptr += serialize_u32(ptr, op->val_len);
+  ptr += serialize_u32(ptr, val_len);
   *ptr = '\n';
   ptr++;
 

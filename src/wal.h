@@ -28,8 +28,8 @@ struct wal {
 struct worker;
 
 int wal_init(struct wal* wal, struct shard* shard, const char* path, const char* dir_path);
-int wal_has_room(const struct wal* wal, const struct store_op* op);
-int wal_append(struct wal* wal, const struct store_op* op);
+int wal_has_room(const struct wal* wal, uint8_t key_len, uint32_t val_len);
+int wal_append(struct wal* wal, enum store_op op, const uint8_t* key, uint8_t key_len, const uint8_t* val, uint32_t val_len);
 int wal_drained(const struct wal* wal);
 void wal_pump(struct worker* w);
 void wal_submit_write(struct worker* w);
