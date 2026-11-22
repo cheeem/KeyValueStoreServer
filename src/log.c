@@ -9,6 +9,7 @@
 #include <sys/stat.h>
 #include <liburing.h>
 
+#include "worker.h"
 #include "utils.h"
 #include "log.h"
 
@@ -50,7 +51,7 @@ static size_t serialize_u32(uint8_t* out, uint32_t n) {
   return len;
 }
 
-int log_append_store_op(struct log* log, enum store_op op, const uint8_t* key, uint8_t key_len, uint32_t val_len) {
+int log_append_store_op(struct log* log, uint8_t op, const uint8_t* key, uint8_t key_len, uint32_t val_len) {
   uint32_t idx = log->status & LOG_ACTIVE_IDX;
   size_t len = log->lens[idx];
   size_t max_len = 

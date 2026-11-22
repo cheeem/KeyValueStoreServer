@@ -1,5 +1,4 @@
-#ifndef KVSS_QUEUE_H
-#define KVSS_QUEUE_H
+#pragma once
 
 #include <stdint.h>
 #include <stdatomic.h>
@@ -22,5 +21,3 @@ void queue_init(struct queue* q);
 int queue_not_empty(struct queue* q);
 int queue_push(struct queue* q, void* ptr);
 void* queue_pop(struct queue* q);
-
-#endif

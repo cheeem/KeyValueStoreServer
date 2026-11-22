@@ -1,5 +1,6 @@
 #include <stdlib.h>
 #include <string.h>
+
 #include "store.h"
 
 #define TAB_INIT_CAP 4096
@@ -32,7 +33,7 @@ static uint64_t hash64(const uint8_t* data, size_t data_len) {
   return hash;
 }
 
-int store_init(struct shard* s) {
+int store_init(struct store* s) {
   memset(s, 0, sizeof* s);
 
   s->table = calloc(TAB_INIT_CAP, sizeof* s->table);
@@ -49,13 +50,13 @@ int store_init(struct shard* s) {
   return 0;
 }
 
-void store_free(struct shard* s) {
+void store_free(struct store* s) {
   free(s->table);
   free(s->arena);
   memset(s, 0, sizeof* s);
 }
 
-static struct kv_entry* find(struct shard* s, uint64_t hash, const uint8_t* key, uint32_t key_len) {
+static struct kv_entry* find(struct store* s, uint64_t hash, const uint8_t* key, uint32_t key_len) {
   uint32_t mask = s->table_cap - 1;
   uint32_t i = (uint32_t)hash & mask;
 
@@ -75,7 +76,7 @@ static struct kv_entry* find(struct shard* s, uint64_t hash, const uint8_t* key,
   }
 }
 
-static int table_grow(struct shard* s) {
+static int table_grow(struct store* s) {
   int cannot_double = s->table_cap > UINT32_MAX / 2;
   if(cannot_double) return -1;
 
@@ -104,7 +105,7 @@ static int table_grow(struct shard* s) {
   return 0;
 }
 
-static int arena_reserve(struct shard* s, size_t extra) {
+static int arena_reserve(struct store* s, size_t extra) {
   int offsets_would_overflow = extra > UINT32_MAX - s->arena_len;
   if(offsets_would_overflow) return -1;
 
@@ -128,7 +129,7 @@ static int arena_reserve(struct shard* s, size_t extra) {
   return 0;
 }
 
-static int put_existing(struct shard* s, struct kv_entry* e, const uint8_t* val, uint32_t val_len) {
+static int put_existing(struct store* s, struct kv_entry* e, const uint8_t* val, uint32_t val_len) {
   int fits_in_prev = val_len <= e->val_cap;
   if(fits_in_prev) {
     memcpy(s->arena + e->val_off, val, val_len);
@@ -149,7 +150,7 @@ static int put_existing(struct shard* s, struct kv_entry* e, const uint8_t* val,
 }
 
 static int put_new(
-  struct shard* s,
+  struct store* s,
   struct kv_entry* e,
   uint64_t hash,
   const uint8_t* key,
@@ -184,7 +185,7 @@ static int put_new(
   return 0;
 }
 
-int store_put(struct shard* s, const uint8_t* key, uint32_t key_len, const uint8_t* val, uint32_t val_len) {
+int store_put(struct store* s, const uint8_t* key, uint32_t key_len, const uint8_t* val, uint32_t val_len) {
   int empty_key = key_len == 0;
   if(empty_key) return -1;
 
@@ -197,7 +198,7 @@ int store_put(struct shard* s, const uint8_t* key, uint32_t key_len, const uint8
   return put_new(s, e, hash, key, key_len, val, val_len);
 }
 
-int store_get(struct shard* s, const uint8_t* key, uint32_t key_len, const uint8_t **val, uint32_t* val_len) {
+int store_get(struct store* s, const uint8_t* key, uint32_t key_len, const uint8_t **val, uint32_t* val_len) {
   int empty_key = key_len == 0;
   if(empty_key) return -1;
 

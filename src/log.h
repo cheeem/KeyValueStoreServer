@@ -1,5 +1,4 @@
-#ifndef KVSS_LOG
-#define KVSS_LOG
+#pragma once
 
 #include <stdint.h> 
 #include <time.h>
@@ -28,11 +27,9 @@ struct worker;
 
 void log_clock_update(struct log* log);
 int log_init(struct log* log, const char* path);
-int log_append_store_op(struct log* log, enum store_op op, const uint8_t* key, uint8_t key_len, uint32_t val_len);
+int log_append_store_op(struct log* log, uint8_t op, const uint8_t* key, uint8_t key_len, uint32_t val_len);
 int log_drained(const struct log* log);
 void log_pump(struct worker* w);
 void log_submit_write(struct worker* w);
 void log_close(struct log* log);
 void log_error(struct log* log);
-
-#endif

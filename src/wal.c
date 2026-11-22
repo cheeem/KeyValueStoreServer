@@ -9,15 +9,12 @@
 #include <sys/stat.h>
 #include <liburing.h>
 
-#include "utils.h"
 #include "worker.h"
-#include "store.h"
 #include "wal.h"
+#include "conn.h"
+#include "store.h"
+#include "utils.h"
 #include "parse.h"
-
-#define WAL_WRITE_BUF_CAP (1024ull * 1024) // 1MB
-#define WAL_READ_BUF_CAP (1024ull * 1024) // 1MB
-#define WAL_PREALLOC_LEN (1024ull * 1024 * 64) // 64MB
 
 #define WAL_CRC_LEN sizeof(uint32_t)
 #define WAL_HEADER_LEN (sizeof(uint32_t) + sizeof(uint8_t) + sizeof(uint8_t) + sizeof(uint32_t))
@@ -50,7 +47,7 @@ int wal_has_room(const struct wal* wal, uint8_t key_len, uint32_t val_len) {
   return record_len <= WAL_WRITE_BUF_CAP - wal->lens[idx];
 }
 
-int wal_append(struct wal* wal, enum store_op op, const uint8_t* key, uint8_t key_len, const uint8_t* val, uint32_t val_len) {
+int wal_append(struct wal* wal, uint8_t op, const uint8_t* key, uint8_t key_len, const uint8_t* val, uint32_t val_len) {
   assert(op == STORE_PUT || op == STORE_DEL);
   assert(key_len != 0 && key_len <= KEY_CAP && val_len <= VAL_CAP);
 
@@ -81,7 +78,7 @@ int wal_append(struct wal* wal, enum store_op op, const uint8_t* key, uint8_t ke
   return 0;
 }
 
-static int wal_replay(int fd, struct shard* shard, uint64_t* replay_offset) {
+int wal_replay(int fd, struct store* store, uint64_t* replay_offset) {
   *replay_offset = 0;
 
   uint8_t* buf = malloc(WAL_READ_BUF_CAP);
@@ -102,7 +99,7 @@ static int wal_replay(int fd, struct shard* shard, uint64_t* replay_offset) {
       const uint8_t* ptr0 = buf + idx;
       const uint8_t* ptr = ptr0;
       uint32_t crc_stored;
-      enum store_op op;
+      uint8_t op;
       uint8_t key_len;
       uint32_t val_len;
 
@@ -138,7 +135,7 @@ static int wal_replay(int fd, struct shard* shard, uint64_t* replay_offset) {
       const uint8_t* val = ptr + key_len;
 
       if(op == STORE_PUT) {
-        int put_failed = store_put(shard, key, key_len, val, val_len) < 0;
+        int put_failed = store_put(store, key, key_len, val, val_len) < 0;
         if(put_failed) {
           failed = 1;
           break;
@@ -183,7 +180,7 @@ static void wal_free(struct wal* wal) {
   wal->fd = -1;
 }
 
-int wal_init(struct wal* wal, struct shard* shard, const char* path, const char* dir_path) {
+int wal_init(struct wal* wal, struct store* store, const char* path, const char* dir_path) {
   int result;
   memset(wal, 0, sizeof(struct wal));
   wal->fd = -1;
@@ -196,7 +193,7 @@ int wal_init(struct wal* wal, struct shard* shard, const char* path, const char*
   if(wal->fd < 0) goto error;
 
   uint64_t replay_offset;
-  result = wal_replay(wal->fd, shard, &replay_offset);
+  result = wal_replay(wal->fd, store, &replay_offset);
   if(result < 0) goto error;
 
   result = ftruncate(wal->fd, (off_t)replay_offset);
@@ -215,6 +212,7 @@ int wal_init(struct wal* wal, struct shard* shard, const char* path, const char*
   }
 
   wal->file_offset = replay_offset;
+  wal->durable_offset = replay_offset;
   wal->alloc_len = replay_offset + WAL_PREALLOC_LEN;
 
   wal->bufs[0] = aligned_alloc(4096, WAL_WRITE_BUF_CAP);
@@ -258,18 +256,24 @@ void wal_close(struct wal* wal) {
   wal_free(wal);
 }
 
-void wal_fatal(struct worker* w, int res) {
-  struct wal* wal = &w->wal;
+void wal_fatal(struct worker* w, struct wal* wal, int res) {
   wal->status |= WAL_FATAL;
   wal->status &= ~(WAL_WRITING | WAL_SYNCING | WAL_RETRY);
   w->status |= WKR_FATAL; 
   (void)res; // TODO: log strerror(-res)
 }
 
-void wal_submit_write(struct worker* w) {
-  struct wal* wal = &w->wal;
-  wal->status |= WAL_WRITING;
+// TODO: inline in .h file? or handle errors? negative values are cast here.
+// uint64_t wal_raw_write(struct wal* wal, uint8_t* buf, uint64_t len) {
+//   return write(wal->fd, buf, len);
+// }
+// uint64_t wal_truncate(struct wal* wal, uint64_t offset) {
+//   return ftruncate(wal->fd, (off_t)offset);
+// }
 
+void wal_submit_write(struct worker* w, struct wal* wal, uint8_t shard_idx) {
+  wal->status |= WAL_WRITING;
+  
   struct io_uring_sqe* sqe = sqe_get(&w->ring);
   if(sqe == NULL) {
     wal->status |= WAL_RETRY;
@@ -283,11 +287,10 @@ void wal_submit_write(struct worker* w) {
   uint64_t offset = wal->file_offset + wal->flush_written;
 
   io_uring_prep_write(sqe, wal->fd, buf, len, offset);
-  io_uring_sqe_set_data64(sqe, CQE_WAL_WRITE);
+  io_uring_sqe_set_data64(sqe, ud_new(CQE_WAL_WRITE, shard_idx, 0));
 }
 
-static void wal_submit_fsync(struct worker* w) {
-  struct wal* wal = &w->wal;
+static void wal_submit_fsync(struct worker* w, struct wal* wal, uint8_t shard_idx) {
   wal->status |= WAL_SYNCING;
 
   struct io_uring_sqe* sqe = sqe_get(&w->ring);
@@ -298,24 +301,22 @@ static void wal_submit_fsync(struct worker* w) {
   wal->status &= ~WAL_RETRY;
 
   io_uring_prep_fsync(sqe, wal->fd, IORING_FSYNC_DATASYNC);
-  io_uring_sqe_set_data64(sqe, CQE_WAL_FSYNC);
+  io_uring_sqe_set_data64(sqe, ud_new(CQE_WAL_FSYNC, shard_idx, 0));
 }
 
-void wal_pump(struct worker* w) {
-  struct wal* wal = &w->wal;
-
+void wal_pump(struct worker* w, struct wal* wal, uint8_t shard_idx) {
   if(wal->status & WAL_FATAL) return;
 
   if(wal->status & WAL_SYNCING) {
     if(wal->status & WAL_RETRY) {
-      wal_submit_fsync(w);
+      wal_submit_fsync(w, wal, shard_idx);
     }
     return;
   }
 
   if(wal->status & WAL_WRITING) {
     if(wal->status & WAL_RETRY) {
-      wal_submit_write(w);
+      wal_submit_write(w, wal, shard_idx);
     }
     return;
   }
@@ -330,7 +331,7 @@ void wal_pump(struct worker* w) {
     if(needs_more_space) {
       int result = fallocate(wal->fd, 0, (off_t)wal->alloc_len, (off_t)WAL_PREALLOC_LEN);
       if(result < 0) {
-        wal_fatal(w, -errno);
+        wal_fatal(w, wal, -errno);
         return;
       }
       wal->alloc_len += WAL_PREALLOC_LEN;
@@ -339,7 +340,7 @@ void wal_pump(struct worker* w) {
     wal->status &= ~WAL_WRITE_WANTED;
     wal->status ^= WAL_ACTIVE_IDX;
     wal->flush_written = 0;
-    wal_submit_write(w);
+    wal_submit_write(w, wal, shard_idx);
     return;
   }
 
@@ -349,7 +350,7 @@ void wal_pump(struct worker* w) {
   if(fsync_wanted) {
     wal->status &= ~WAL_FSYNC_WANTED;
     int unsynced = (wal->status & WAL_UNSYNCED) != 0;
-    if(unsynced) wal_submit_fsync(w);
+    if(unsynced) wal_submit_fsync(w, wal, shard_idx);
   }
 }
 

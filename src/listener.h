@@ -1,8 +1,5 @@
-#ifndef KVSS_LISTENER_H
-#define KVSS_LISTENER_H
+#pragma once
 
 #include <stdint.h>
 
 int listener_init(uint16_t port, int backlog);
-
-#endif

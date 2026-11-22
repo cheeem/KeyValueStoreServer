@@ -1,11 +1,7 @@
-#ifndef KVSS_STORE_H
-#define KVSS_STORE_H
+#pragma once
 
 #include <stdint.h>
 #include <stddef.h>
-
-#define KEY_CAP 128
-#define VAL_CAP (RESP_BUF_CAP - RESP_GET_HEADERS_CAP)
 
 enum store_op { 
   STORE_GET = 0, 
@@ -22,7 +18,7 @@ struct kv_entry {
   uint32_t val_cap;
 };
 
-struct shard {
+struct store {
   struct kv_entry* table;
   uint8_t* arena;
   size_t arena_len;
@@ -32,9 +28,7 @@ struct shard {
   uint32_t table_len;
 };
 
-int store_init(struct shard* s);
-void store_free(struct shard* s);
-int store_put(struct shard* s, const uint8_t* key, uint32_t key_len, const uint8_t* val, uint32_t val_len);
-int store_get(struct shard* s, const uint8_t* key, uint32_t key_len, const uint8_t **val, uint32_t* val_len);
-
-#endif
+int store_init(struct store* s);
+void store_free(struct store* s);
+int store_put(struct store* s, const uint8_t* key, uint32_t key_len, const uint8_t* val, uint32_t val_len);
+int store_get(struct store* s, const uint8_t* key, uint32_t key_len, const uint8_t **val, uint32_t* val_len);
