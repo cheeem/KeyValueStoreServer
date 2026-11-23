@@ -4,13 +4,14 @@
 
 struct worker;
 #include "worker.h"
+#include "wal.h"
 
 #define REQ_BUF_CAP 2048
 #define RESP_BUF_CAP 2048
 #define RESP_GET_HEADERS_CAP 128
 
 #define KEY_CAP 128
-#define VAL_CAP (RESP_BUF_CAP - RESP_GET_HEADERS_CAP)
+#define VAL_CAP (RESP_BUF_CAP - RESP_GET_HEADERS_CAP - WAL_HEADER_LEN)
 
 struct conn {
   const uint8_t* resp_ptr;
@@ -22,6 +23,8 @@ struct conn {
   uint32_t gen;
   uint16_t status;
   uint8_t shard_idx;
+  uint64_t repl_offset;
+  uint64_t repl_acked;
   uint8_t req_buf[REQ_BUF_CAP];
   uint8_t resp_buf[RESP_BUF_CAP];
 }; 
@@ -35,7 +38,11 @@ enum conn_status_mask {
   CONN_RECV_ARMED       = (1 << 5),
   CONN_WRITING          = (1 << 6), // 0 = reading, 1 = writing
   CONN_CANCEL_SUBMITTED = (1 << 7),
-  CONN_CLOSE_SUBMITTED  = (1 << 8)
+  CONN_CLOSE_SUBMITTED  = (1 << 8),
+  CONN_REPL_RECEIVER    = (1 << 9),
+  CONN_REPL_STREAMING   = (1 << 10),
+  CONN_REPL_READING     = (1 << 11),
+  CONN_ACK_PENDING      = (1 << 12)
 };
 
 struct conn* conn_init(struct worker* w, uint32_t conn_idx, uint8_t socket_idx);

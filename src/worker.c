@@ -11,11 +11,15 @@
 #include "conn.h"
 #include "utils.h"
 #include "store.h"
+#include "repl.h"
 #include "wal.h"
 #include "log.h"
 #include "listener.h"
 
-#define PORT 9000
+#define CLIENT_PORT 9000
+#define ADMIN_PORT 10000
+#define NODE_PORT 11000
+
 #define CONNS_CAP 1024 // must be <= 2^24 to fit in ud bits
 #define PATH_CAP 20
 #define IO_URING_SQE_QUEUE_CAP 256
@@ -126,7 +130,11 @@ static void worker_on_recv(struct worker* w, struct conn* c, int res, uint32_t f
     size_t recv_buf_idx = (size_t)(flags >> IORING_CQE_BUFFER_SHIFT);
     if(conn_not_stale && res > 0 && ((c->status & CONN_CLOSING) == 0)) {
       uint8_t* recv_buf = w->bufs + recv_buf_idx* RECV_BUF_CAP;
-      conn_req(w, c, recv_buf, res);
+      uint32_t peer = c->status & CONN_PEER;
+      switch(peer) {
+        case(PEER_CLIENT): conn_req(w, c, recv_buf, res);   break;
+        case(PEER_NODE): repl_on_recv(w, c, recv_buf, res); break;
+      }
     }
     worker_recycle_buf(w, recv_buf_idx);
   }
@@ -191,10 +199,13 @@ static void worker_on_send(struct worker* w, struct conn* c, int res) {
     return;
   }
 
-  c->req_len = 0;
+  int peer = c->status & CONN_PEER;
+  // TODO: check if i should call if(peer == PEER_CLIENT) c->req_len = 0;
   c->resp_len = 0;
   c->resp_sent = 0;
   c->status &= ~CONN_WRITING;
+
+  if(peer == PEER_NODE) repl_on_sent(w, c);
 
   if((c->status & CONN_KEEP_ALIVE) == 0) {
     conn_start_close(w, c);
@@ -213,10 +224,14 @@ static void worker_on_close(struct worker* w, struct conn* c, int res) {
   if(res < 0) {
     // log warning "close_direct"
   }
+  int peer = c->status & CONN_PEER;
+
   c->status &= ~CONN_IN_USE;
   c->gen++;
   w->conns_len--;
   w->status &= ~WKR_ACCEPT_PAUSED_ALL;
+
+  if(peer == PEER_NODE) repl_on_conn_close(w, c);
 } 
 
 static void worker_on_timer(struct worker* w) {
@@ -320,6 +335,9 @@ static void worker_on_wal_fsync(struct worker* w, uint8_t shard_idx, int res) {
   }
 
   wal->status &= ~(WAL_SYNCING | WAL_UNSYNCED);
+  wal->durable_offset = wal->file_offset;
+
+  repl_on_durable(w, s);
   wal_pump(w, wal, shard_idx);
 }
 
@@ -360,6 +378,10 @@ static void worker_cqe_handle(struct worker* w, uint64_t ud, int res, uint32_t f
     case CQE_SEND:      worker_on_send(w, c, res);            return;
     case CQE_CANCEL:    worker_on_cancel(w, c);               return;
     case CQE_CLOSE:     worker_on_close(w, c, res);           return;
+    // case CQE_REPL_WRITE: 
+    case CQE_REPL_READ:     repl_on_read(w, c, res);          return;
+    case CQE_REPL_CONNECT:  repl_on_connect(w, c);            return;
+    // case CQE_META_WRITE:
   }
 }
 
@@ -399,6 +421,7 @@ void* worker_main(void* arg) {
   struct io_uring_params p;
 
   memset(&w, 0, sizeof(struct worker));
+  crc32c_init();
   // TODO: arg should be hosted array, memset here
 
   // TODO: create a helper for this
@@ -459,6 +482,7 @@ void* worker_main(void* arg) {
       goto error_shard;
     }
     s->idx = shard_idx;
+    s->conn_idx = -1;
     s->status = 0;
     w.shards[shard_idx] = s;
   }
@@ -467,7 +491,7 @@ void* worker_main(void* arg) {
   if(result < 0) goto error_shard;
 
   memset(w.socket_fds, -1, sizeof(int) * SOCKETS_CAP);
-  w.socket_fds[PEER_CLIENT] = listener_init(PORT, SOMAXCONN);
+  w.socket_fds[PEER_CLIENT] = listener_init(CLIENT_PORT, SOMAXCONN);
   if(w.socket_fds[PEER_CLIENT] == -1) goto error_log;
 
   w.tick_ts.tv_sec = 0;
@@ -542,6 +566,7 @@ error_shard:
     wal_close(&s->wal);
     store_free(&s->store);
   }
+  free(shards);
 error_br:
   io_uring_free_buf_ring(&w.ring, w.br, RECV_BUF_POOL_CAP, RECV_BUF_GROUP);
 error_bufs:

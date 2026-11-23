@@ -27,6 +27,7 @@ struct shard {
   struct store store;
   struct wal wal;
   uint32_t status;
+  int16_t conn_idx;
   uint8_t idx;
 };
 

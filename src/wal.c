@@ -15,13 +15,17 @@
 #include "store.h"
 #include "utils.h"
 #include "parse.h"
+#include "repl.h"
 
 #define WAL_CRC_LEN sizeof(uint32_t)
-#define WAL_HEADER_LEN (sizeof(uint32_t) + sizeof(uint8_t) + sizeof(uint8_t) + sizeof(uint32_t))
+
+// extern inline uint64_t wal_end_offset(const struct wal* wal);
+// extern inline uint32_t wal_room(const struct wal* wal);
+// extern inline int wal_has_room(const struct wal* wal, uint8_t key_len, uint32_t val_len);
 
 static uint32_t crc_table[256];
 
-static void crc32c_init(void) {
+void crc32c_init(void) { // TODO: add to .h, call in worker_main()
   for(uint32_t i = 0; i < 256; i++) {
     uint32_t c = i;
     for(int k = 0; k < 8; k++) {
@@ -39,12 +43,26 @@ static uint32_t crc32c(const uint8_t* p, size_t len) {
   return ~c;
 }
 
-int wal_has_room(const struct wal* wal, uint8_t key_len, uint32_t val_len) {
-  if(wal->status & WAL_FATAL) return 0;
+int wal_record_len(const uint8_t* buf, size_t len) {
+  int header_incomplete = len < WAL_HEADER_LEN;
+  if(header_incomplete) return 0;
 
-  uint32_t idx = wal->status & WAL_ACTIVE_IDX;
-  size_t record_len = WAL_HEADER_LEN + key_len + val_len;
-  return record_len <= WAL_WRITE_BUF_CAP - wal->lens[idx];
+  uint8_t op;
+  uint8_t key_len;
+  uint32_t val_len;
+  const uint8_t* ptr = buf + WAL_CRC_LEN;
+  memcpy(&op, ptr, sizeof(op));
+  ptr += sizeof(op);
+  memcpy(&key_len, ptr, sizeof(key_len));
+  ptr += sizeof(key_len);
+  memcpy(&val_len, ptr, sizeof(val_len));
+
+  int invalid_type = op != STORE_PUT && op != STORE_DEL;
+  int invalid_lengths = key_len == 0 || key_len > KEY_CAP || val_len > VAL_CAP;
+  int invalid_del = op == STORE_DEL && val_len != 0;
+  if(invalid_type || invalid_lengths || invalid_del) return -1;
+
+  return (int)(WAL_HEADER_LEN + key_len + val_len);
 }
 
 int wal_append(struct wal* wal, uint8_t op, const uint8_t* key, uint8_t key_len, const uint8_t* val, uint32_t val_len) {
@@ -78,87 +96,83 @@ int wal_append(struct wal* wal, uint8_t op, const uint8_t* key, uint8_t key_len,
   return 0;
 }
 
-int wal_replay(int fd, struct store* store, uint64_t* replay_offset) {
+int wal_append_buf(struct wal* wal, const uint8_t* buf, uint32_t len) {
+  if(wal->status & WAL_FATAL) return -1;
+  uint32_t idx = wal->status & WAL_ACTIVE_IDX;
+  if(len > WAL_WRITE_BUF_CAP - wal->lens[idx]) return -1;
+  memcpy(wal->bufs[idx] + wal->lens[idx], buf, len);
+  wal->lens[idx] += len;
+  return 0;
+}
+
+int wal_replay(struct store* store, const uint8_t* record, size_t record_len) {
+  uint32_t record_crc;
+  memcpy(&record_crc, record, sizeof(record_crc));
+  uint32_t crc = crc32c(record + WAL_CRC_LEN, record_len - WAL_CRC_LEN);
+  int invalid_checksum = crc != record_crc;
+  if(invalid_checksum) return REPLAY_INVALID;
+
+  uint8_t op = record[WAL_CRC_LEN];
+  uint8_t key_len = record[WAL_CRC_LEN + sizeof(op)];
+  const uint8_t* key = record + WAL_HEADER_LEN;
+  const uint8_t* val = key + key_len;
+  uint32_t val_len = (uint32_t)(record_len - WAL_HEADER_LEN - key_len);
+
+  int result = 0;
+  switch(op) {
+    case(STORE_PUT): 
+      result = store_put(store, key, key_len, val, val_len); 
+      break;
+  }
+
+  if(result < 0)
+    return REPLAY_FAILED;
+  else
+    return REPLAY_MORE;
+}
+
+int wal_replay_buf(struct store* store, const uint8_t* buf, size_t len, size_t* replay_offset) {
+  int result = REPLAY_MORE;
+
+  size_t idx = 0;
+  while(idx < len) {
+    int record_len = wal_record_len(buf + idx, len - idx);
+    if(record_len < 0) {
+      result = REPLAY_INVALID;
+      break;
+    }
+
+    int record_incomplete = record_len == 0 || (size_t)record_len > len - idx;
+    if(record_incomplete) break;
+
+    result = wal_replay(store, buf + idx, (size_t)record_len);
+    if(result != REPLAY_MORE) break;
+    idx += (size_t)record_len;
+  }
+
+  *replay_offset = idx;
+  return result;
+}
+
+int wal_replay_file(int fd, struct store* store, uint64_t* replay_offset) {
   *replay_offset = 0;
 
   uint8_t* buf = malloc(WAL_READ_BUF_CAP);
   if(buf == NULL) return -1;
 
-  size_t idx = 0;
   size_t len = 0;
   uint64_t read_offset = 0;
-  int invalid_tail = 0;
-  int failed = 0;
+  int rc = 0;
 
-  while(!invalid_tail && !failed) {
-    while(1) {
-      size_t remaining = len - idx;
-      int header_incomplete = remaining < WAL_HEADER_LEN;
-      if(header_incomplete) break;
-
-      const uint8_t* ptr0 = buf + idx;
-      const uint8_t* ptr = ptr0;
-      uint32_t crc_stored;
-      uint8_t op;
-      uint8_t key_len;
-      uint32_t val_len;
-
-      memcpy(&crc_stored, ptr, sizeof(crc_stored));
-      ptr += sizeof(crc_stored);
-      memcpy(&op, ptr, sizeof(op));
-      ptr += sizeof(op);
-      memcpy(&key_len, ptr, sizeof(key_len));
-      ptr += sizeof(key_len);
-      memcpy(&val_len, ptr, sizeof(val_len));
-      ptr += sizeof(val_len);
-
-      int invalid_type = op != STORE_PUT && op != STORE_DEL;
-      int invalid_lengths = key_len == 0 || key_len > KEY_CAP || val_len > VAL_CAP;
-      int invalid_del = op == STORE_DEL && val_len != 0;
-      if(invalid_type || invalid_lengths || invalid_del) {
-        invalid_tail = 1;
-        break;
-      }
-
-      size_t record_len = WAL_HEADER_LEN + key_len + val_len;
-      int record_incomplete = remaining < record_len;
-      if(record_incomplete) break;
-
-      uint32_t crc = crc32c(ptr0 + WAL_CRC_LEN, record_len - WAL_CRC_LEN);
-      int invalid_checksum = crc != crc_stored;
-      if(invalid_checksum) {
-        invalid_tail = 1;
-        break;
-      }
-
-      const uint8_t* key = ptr;
-      const uint8_t* val = ptr + key_len;
-
-      if(op == STORE_PUT) {
-        int put_failed = store_put(store, key, key_len, val, val_len) < 0;
-        if(put_failed) {
-          failed = 1;
-          break;
-        }
-      }
-
-      idx += record_len;
-      *replay_offset += record_len;
-    }
-    if(invalid_tail || failed) break;
-
-    memmove(buf, buf + idx, len - idx);
-    len -= idx;
-    idx = 0;
-
+  while(1) {
     ssize_t bytes;
     do {
       bytes = pread(fd, buf + len, WAL_READ_BUF_CAP - len, (off_t)read_offset);
     } while(bytes < 0 && errno == EINTR);
 
-    if(bytes < 0) {
-      failed = 1;
-      break;
+    if(bytes < 0) { 
+      rc = -1; 
+      break; 
     }
 
     int end_of_file = bytes == 0;
@@ -166,10 +180,16 @@ int wal_replay(int fd, struct store* store, uint64_t* replay_offset) {
 
     len += (size_t)bytes;
     read_offset += (uint64_t)bytes;
+
+    int result = wal_replay_buf(store, buf, len, replay_offset);
+    switch(result) {
+      case(REPLAY_FAILED): rc = -1; break;
+      case(REPLAY_INVALID): break;
+    }
   }
 
   free(buf);
-  return failed ? -1 : 0;
+  return rc;
 }
 
 static void wal_free(struct wal* wal) {
@@ -184,7 +204,6 @@ int wal_init(struct wal* wal, struct store* store, const char* path, const char*
   int result;
   memset(wal, 0, sizeof(struct wal));
   wal->fd = -1;
-  crc32c_init();
 
   int created = access(path, F_OK) != 0;
   int flags = O_RDWR | O_CREAT | O_CLOEXEC;
@@ -193,9 +212,8 @@ int wal_init(struct wal* wal, struct store* store, const char* path, const char*
   if(wal->fd < 0) goto error;
 
   uint64_t replay_offset;
-  result = wal_replay(wal->fd, store, &replay_offset);
+  result = wal_replay_file(wal->fd, store, &replay_offset);
   if(result < 0) goto error;
-
   result = ftruncate(wal->fd, (off_t)replay_offset);
   if(result < 0) goto error;
   result = fallocate(wal->fd, 0, (off_t)replay_offset, (off_t)WAL_PREALLOC_LEN);
@@ -262,14 +280,6 @@ void wal_fatal(struct worker* w, struct wal* wal, int res) {
   w->status |= WKR_FATAL; 
   (void)res; // TODO: log strerror(-res)
 }
-
-// TODO: inline in .h file? or handle errors? negative values are cast here.
-// uint64_t wal_raw_write(struct wal* wal, uint8_t* buf, uint64_t len) {
-//   return write(wal->fd, buf, len);
-// }
-// uint64_t wal_truncate(struct wal* wal, uint64_t offset) {
-//   return ftruncate(wal->fd, (off_t)offset);
-// }
 
 void wal_submit_write(struct worker* w, struct wal* wal, uint8_t shard_idx) {
   wal->status |= WAL_WRITING;

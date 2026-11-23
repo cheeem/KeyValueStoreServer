@@ -345,7 +345,7 @@ void conn_req(struct worker* w, struct conn* c, const uint8_t* data, uint32_t le
     return;
   }
 
-  if(content_len > VAL_CAP - VAL_JSON_BOILERPLATE_LEN) {
+  if(content_len > (int)(VAL_CAP - VAL_JSON_BOILERPLATE_LEN)) {
     conn_resp_reject(w, c, RESP_413, RESP_413_LEN);
     return;
   }
