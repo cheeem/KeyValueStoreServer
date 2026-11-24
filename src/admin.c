@@ -10,6 +10,8 @@
 #include "admin.h"
 #include "parse.h"
 
+#include <unistd.h>
+
 static const uint8_t RESP_200_CLOSE[] = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
 static const uint8_t RESP_400_CLOSE[] = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
 static const uint8_t RESP_404_CLOSE[] = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
@@ -115,7 +117,7 @@ void admin_on_recv(struct worker* w, struct conn* c, const uint8_t* data, uint32
   
   int body_idx = phr_parse_request((char*)c->req_buf, c->req_len, &method, &method_len, &path, &path_len, &version, headers, &headers_len, 0);
   const uint8_t* body_buf = c->req_buf + body_idx;
-  // size_t body_len = c->req_len - body_idx;
+  size_t body_len = c->req_len - body_idx;
 
   switch(body_idx) {
     case(PHR_INCOMPLETE): // -2
@@ -130,7 +132,6 @@ void admin_on_recv(struct worker* w, struct conn* c, const uint8_t* data, uint32
 
   int method_get = MATCH_CASE(method, method_len, METHOD_GET);
   int method_post = MATCH_CASE(method, method_len, METHOD_POST);
-
 
   size_t idx;
   const char* str;
@@ -164,9 +165,9 @@ get:
   // TODO: throw shard_idx parsing into its own function
   // would probably overwrite the next byte after path
   // im fine with that if it works
-  idx = parse_find_r((uint8_t*)path, len, '/');
-  str = path + idx;
-  str_len = path_len - idx;
+  idx = parse_find_r((uint8_t*)path, path_len, '/');
+  str = path + idx + 1;
+  str_len = path_len - idx - 1;
   result = parse_int((uint8_t*)str, str_len, &shard_idx);
   if(result < 0) {
       admin_resp(w, c, RESP_400_CLOSE, sizeof(RESP_400_CLOSE)-1);
@@ -187,16 +188,15 @@ get:
   admin_resp(w, c, RESP_404_CLOSE, sizeof(RESP_404_CLOSE)-1);
   return;
 post:
-  idx = parse_find_r((uint8_t*)path, len, '/');
-  str = path + idx;
-  str_len = path_len - idx;
+  idx = parse_find_r((uint8_t*)path, path_len, '/');
+  str = path + idx + 1;
+  str_len = path_len - idx - 1;
   result = parse_int((uint8_t*)str, str_len, &shard_idx);
   if(result < 0) {
       admin_resp(w, c, RESP_400_CLOSE, sizeof(RESP_400_CLOSE)-1);
       return;
   }
   path_len = idx;
-
   if(MATCH_CASE(path, path_len, "/__admin/shard/primary")) {
     admin_primary(w, c, shard_idx);
     return;
@@ -204,7 +204,7 @@ post:
 
   if(MATCH_CASE(path, path_len, "/__admin/shard/replica")) {
     // TODO: move parsing into admin_replica? length check?
-    result = sscanf((char*)body_buf, "/replica/%15[0-9.]:%u", ip, &port);
+    result = sscanf((char*)body_buf, "%15[0-9.]:%u", ip, &port);
     if(result != 2) {
       admin_resp(w, c, RESP_400_CLOSE, sizeof(RESP_400_CLOSE)-1);
       return;
