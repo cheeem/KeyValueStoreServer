@@ -14,6 +14,8 @@
 #include "parse.h"
 #include "wal.h"
 
+#define VAL_JSON_BOILERPLATE_LEN 12
+
 static const uint8_t RESP_200_CLOSE[]       = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
 static const uint8_t RESP_200_KEEP_ALIVE[]  = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
 static const uint8_t RESP_400_CLOSE[]       = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
@@ -39,24 +41,6 @@ static const uint8_t* RESP_421[2]     = { RESP_421_CLOSE, RESP_421_KEEP_ALIVE };
 static const uint32_t RESP_421_LEN[2] = { sizeof(RESP_421_CLOSE)-1, sizeof(RESP_421_KEEP_ALIVE)-1 };
 static const uint8_t* RESP_503[2]     = { RESP_503_CLOSE, RESP_503_KEEP_ALIVE };
 static const uint32_t RESP_503_LEN[2] = { sizeof(RESP_503_CLOSE)-1, sizeof(RESP_503_KEEP_ALIVE)-1 };
-
-#define VAL_JSON_BOILERPLATE_LEN 12
-
-#define PHR_INCOMPLETE -2
-#define PHR_BAD_REQUEST -1
-
-#define HEADERS_LEN 32
-#define HEADER_NAME_X_SHARD "X-Shard"
-#define HEADER_NAME_CONNECTION "Connection"
-#define HEADER_NAME_TRANSFER_ENCODING "Transfer-Encoding"
-#define HEADER_NAME_CONTENT_LENGTH "Content-Length"
-#define HEADER_VALUE_CLOSE "close"
-#define HEADER_EXISTS(name, len, match) (((len) == sizeof((match))-1) && (strncasecmp((name), (match), sizeof((match))-1) == 0))
-
-#define METHOD_GET "GET"
-#define METHOD_POST "POST"
-#define METHOD_PUT "PUT"
-#define METHOD_DELETE "DELETE"
 
 struct conn* conn_init(struct worker* w, uint32_t conn_idx, uint8_t socket_idx) {
   struct conn* c = w->conns + conn_idx;
@@ -149,7 +133,7 @@ static uint32_t conn_fmt_get(struct conn* c, const uint8_t* val, uint32_t val_le
   return (uint32_t)total_len;
 }
 
-static void conn_resp(struct worker* w, struct conn* c, const uint8_t* ptr, uint32_t len) {
+void conn_resp(struct worker* w, struct conn* c, const uint8_t* ptr, uint32_t len) {
   c->resp_ptr = ptr;
   c->resp_len = len;
   c->resp_sent = 0;
@@ -158,7 +142,7 @@ static void conn_resp(struct worker* w, struct conn* c, const uint8_t* ptr, uint
   if(result < 0) conn_start_close(w, c);
 }
 
-static void conn_resp_reject(struct worker* w, struct conn* c, const uint8_t* ptrs[2], const uint32_t lens[2]) {
+static inline void conn_resp_reject(struct worker* w, struct conn* c, const uint8_t* ptrs[2], const uint32_t lens[2]) {
   c->status &= ~CONN_KEEP_ALIVE;
   conn_resp(w, c, ptrs[0], lens[0]);
 }
@@ -262,10 +246,6 @@ void conn_req(struct worker* w, struct conn* c, const uint8_t* data, uint32_t le
     return;
   }
 
-  // TODO: check path if it's a special type of request, handle and return early
-  // REQ_MIGRATE_LEN == path_len && memcmp(path, REQ_MIGRATE, REQ_MIGRATE_LEN)
-  // probably call a separate function and return
-
   int http_1_0 = version == 0;
   if(http_1_0) {
     c->status &= ~CONN_KEEP_ALIVE;
@@ -275,25 +255,23 @@ void conn_req(struct worker* w, struct conn* c, const uint8_t* data, uint32_t le
   int shard_idx = -1;
   for(size_t i = 0; i < headers_len; i++) {
     struct phr_header* h = headers + i;
-    if(HEADER_EXISTS(h->name, h->name_len, HEADER_NAME_X_SHARD)) {
+    if(MATCH_NO_CASE(h->name, h->name_len, HEADER_NAME_X_SHARD)) {
       parse_int((uint8_t*)h->value, h->value_len, &shard_idx);
     }
     int connection_close = 
-      HEADER_EXISTS(h->name, h->name_len, HEADER_NAME_CONNECTION) &&
-      HEADER_EXISTS(h->value, h->value_len, HEADER_VALUE_CLOSE);
+      MATCH_NO_CASE(h->name, h->name_len, HEADER_NAME_CONNECTION) &&
+      MATCH_NO_CASE(h->value, h->value_len, HEADER_VALUE_CLOSE);
     if(connection_close) {
       c->status &= ~CONN_KEEP_ALIVE;
     }
-    if(HEADER_EXISTS(h->name, h->name_len, HEADER_NAME_TRANSFER_ENCODING)) {
+    if(MATCH_NO_CASE(h->name, h->name_len, HEADER_NAME_TRANSFER_ENCODING)) {
       conn_resp_reject(w, c, RESP_400, RESP_400_LEN);
       return;
     }
-    if(HEADER_EXISTS(h->name, h->name_len, HEADER_NAME_CONTENT_LENGTH)) {
+    if(MATCH_NO_CASE(h->name, h->name_len, HEADER_NAME_CONTENT_LENGTH)) {
       parse_int((uint8_t*)h->value, h->value_len, &content_len);
     }
   }
-  // shard_idx = 0; // TODO: remove later, for testing
-
   int keep_alive = (c->status & CONN_KEEP_ALIVE) != 0;
 
   const uint8_t* key = (uint8_t*)path;
@@ -302,15 +280,9 @@ void conn_req(struct worker* w, struct conn* c, const uint8_t* data, uint32_t le
   const uint8_t* body_buf = c->req_buf + body_idx;
   size_t body_len = c->req_len - body_idx;
 
-  int method_get = 
-      method_len == sizeof(METHOD_GET)-1 && 
-      memcmp(method, METHOD_GET, sizeof(METHOD_GET)-1) == 0;
-  int method_put = 
-      method_len == sizeof(METHOD_PUT)-1 && 
-      memcmp(method, METHOD_PUT, sizeof(METHOD_PUT)-1) == 0;
-  int method_post = 
-      method_len == sizeof(METHOD_POST)-1 && 
-      memcmp(method, METHOD_POST, sizeof(METHOD_POST)-1) == 0;
+  int method_get = MATCH_CASE(method, method_len, METHOD_GET);
+  int method_put = MATCH_CASE(method, method_len, METHOD_PUT);
+  int method_post = MATCH_CASE(method, method_len, METHOD_POST);
 
   if(shard_idx < 0 || shard_idx >= SHARDS_CAP) {
     conn_resp_reject(w, c, RESP_400, RESP_400_LEN);

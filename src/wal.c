@@ -170,22 +170,28 @@ int wal_replay_file(int fd, struct store* store, uint64_t* replay_offset) {
       bytes = pread(fd, buf + len, WAL_READ_BUF_CAP - len, (off_t)read_offset);
     } while(bytes < 0 && errno == EINTR);
 
-    if(bytes < 0) { 
-      rc = -1; 
-      break; 
+    if(bytes < 0) {
+      rc = -1;
+      break;
     }
 
-    int end_of_file = bytes == 0;
+    int end_of_file = bytes == 0; // leftover bytes are a torn tail
     if(end_of_file) break;
 
     len += (size_t)bytes;
     read_offset += (uint64_t)bytes;
 
-    int result = wal_replay_buf(store, buf, len, replay_offset);
-    switch(result) {
-      case(REPLAY_FAILED): rc = -1; break;
-      case(REPLAY_INVALID): break;
+    size_t consumed = 0;
+    int result = wal_replay_buf(store, buf, len, &consumed);
+    *replay_offset += consumed;
+    if(result == REPLAY_FAILED) {
+      rc = -1;
+      break;
     }
+    if(result == REPLAY_INVALID) break;
+
+    memmove(buf, buf + consumed, len - consumed);
+    len -= consumed;
   }
 
   free(buf);

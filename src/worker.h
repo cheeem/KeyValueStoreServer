@@ -3,8 +3,10 @@
 #include <stdint.h>
 #include <sys/signalfd.h>
 #include <linux/time_types.h>
+#include <arpa/inet.h>
 #include <liburing.h>
 
+#define CONNS_CAP 1024 // must be <= 2^24 to fit in ud bits
 #define SHARDS_CAP 100
 #define SOCKETS_CAP 3
 
@@ -26,15 +28,24 @@ struct conn;
 struct shard {
   struct store store;
   struct wal wal;
+  struct sockaddr_in follow_addr;
+  uint64_t rebuild_offset;
   uint32_t status;
+  uint16_t dial_wait;
   int16_t conn_idx;
   uint8_t idx;
 };
 
+struct config {
+  uint16_t client_port;
+  uint16_t admin_port; // 0 = admin listener disabled
+  uint16_t node_port;  // 0 = node listener disabled
+  uint8_t role[SHARDS_CAP];
+  struct sockaddr_in follow[SHARDS_CAP];
+};
+
 struct worker {
   struct io_uring ring;
-  // struct store store; // remove later
-  // struct wal wal; // remove later
   struct log log;
   struct __kernel_timespec tick_ts;
   struct signalfd_siginfo sig_info;
@@ -63,9 +74,17 @@ enum worker_status_mask {
 };
 
 enum shard_status_mask {
-  SHARD_REPLICA = 1,
-  SHARD_PAUSED  = (1 << 1),
-  SHARD_SYNCING = (1 << 2)
+  SHARD_REPLICA   = 1,
+  SHARD_PAUSED    = (1 << 1),
+  SHARD_FOLLOWING = (1 << 2),
+  SHARD_DIALING   = (1 << 3), 
+  SHARD_REBUILD   = (1 << 4)
+};
+
+enum shard_role {
+  SHARD_ROLE_NONE = 0,
+  SHARD_ROLE_PRIMARY = 1,
+  SHARD_ROLE_REPLICA = 2 
 };
 
 enum peer { // listeners, connections
@@ -85,10 +104,12 @@ enum cqe_op_type {
   CQE_LOG_WRITE,
   CQE_WAL_WRITE,
   CQE_WAL_FSYNC,
+  CQE_REPL_SOCKET,
   CQE_REPL_CONNECT,
   CQE_REPL_READ,
-  CQE_META_WRITE,
   CQE_SIGNAL
 };
 
+struct shard* worker_shard_open(struct worker* w, uint32_t id);
+void worker_state_save(const struct worker* w);
 void* worker_main(void* arg);
