@@ -8,15 +8,9 @@
 
 #include "listener.h"
 
-int listener_init(uint16_t port, int backlog) {
+int listener_init(const struct sockaddr_in* socket_addr_in, int backlog) {
   int result, errno_tmp;
-
-  struct sockaddr_in socket_addr_in;
-  const struct sockaddr* socket_addr = (const struct sockaddr*)&socket_addr_in;
-  memset(&socket_addr_in, 0, sizeof(struct sockaddr_in));
-  socket_addr_in.sin_family = AF_INET;
-  socket_addr_in.sin_port = htons(port);
-  socket_addr_in.sin_addr.s_addr = htonl(INADDR_ANY);
+  const struct sockaddr* socket_addr = (const struct sockaddr*)socket_addr_in;
 
   int socket_flags = SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC;
   int socket_fd = socket(AF_INET, socket_flags, 0);

@@ -78,8 +78,6 @@ static struct conn* worker_get_conn(struct worker* w, uint32_t conn_idx, uint32_
   return NULL;
 }
 
-//////////
-
 struct shard* worker_shard_open(struct worker* w, uint32_t id) {
   int result;
   struct shard* s = calloc(1, sizeof(struct shard));
@@ -104,6 +102,12 @@ struct shard* worker_shard_open(struct worker* w, uint32_t id) {
   s->conn_idx = -1;
   w->shards[id] = s;
   return s;
+}
+
+void worker_shard_unlink(uint32_t idx) {
+  char path[PATH_CAP];
+  snprintf(path, PATH_CAP, "shard%u.wal", idx);
+  unlink(path);
 }
 
 static void worker_shards_free(struct worker* w) {
@@ -136,18 +140,19 @@ static int shard_rebuild(struct shard* s, uint64_t offset) {
   return wal_init(&s->wal, &s->store, path, ".");
 }
 
-// TODO: re-design this to use binary encoding
+// TODO: binary encoding?
 void worker_state_save(const struct worker* w) {
   FILE* f = fopen("node.state.tmp", "w");
   if(f == NULL) return;
 
   for(int i = 0; i < SHARDS_CAP; i++) {
     const struct shard* s = w->shards[i];
-    if(s == NULL) continue;
+    if(s == NULL || (s->status & SHARD_DROP)) continue;
     if(s->status & SHARD_REPLICA) {
       char ip[INET_ADDRSTRLEN];
       inet_ntop(AF_INET, &s->follow_addr.sin_addr, ip, sizeof(ip));
-      fprintf(f, "%d R %s:%u\n", i, ip, ntohs(s->follow_addr.sin_port));
+      int wipe = (s->status & SHARD_REBUILD) && s->rebuild_offset == 0; 
+      fprintf(f, "%d R %s:%u%s\n", i, ip, ntohs(s->follow_addr.sin_port), wipe ? " W" : "");
     } else {
       fprintf(f, "%d P\n", i);
     }
@@ -161,11 +166,23 @@ void worker_state_save(const struct worker* w) {
 
 static void worker_shard_service(struct worker* w, struct shard* s) {
   int shard_busy = s->conn_idx >= 0 || (s->status & SHARD_DIALING);
+  int wal_busy = (s->wal.status & (WAL_WRITING | WAL_SYNCING)) != 0;
+
+  if(s->status & SHARD_DROP) {
+    if(shard_busy || wal_busy) return;
+    uint32_t shard_idx = s->idx;
+    wal_close(&s->wal);
+    store_free(&s->store);
+    free(s);
+    w->shards[shard_idx] = NULL;
+    worker_shard_unlink(shard_idx);
+    worker_state_save(w);
+    return;
+  }
 
   if(s->status & SHARD_REBUILD) {
-    int wal_busy = (s->wal.status & (WAL_WRITING | WAL_SYNCING)) != 0;
     if(shard_busy || wal_busy) return;
-
+    int wiped = s->rebuild_offset == 0;
     int result = shard_rebuild(s, s->rebuild_offset);
     if(result < 0) {
       w->status |= WKR_FATAL;
@@ -173,6 +190,7 @@ static void worker_shard_service(struct worker* w, struct shard* s) {
     }
     s->status &= ~SHARD_REBUILD;
     s->dial_wait = 0;
+    if(wiped) worker_state_save(w);
     return;
   }
 
@@ -238,7 +256,7 @@ static void worker_on_recv(struct worker* w, struct conn* c, int res, uint32_t f
   if(buffer_consumed) {
     size_t recv_buf_idx = (size_t)(flags >> IORING_CQE_BUFFER_SHIFT);
     if(conn_not_stale && res > 0 && ((c->status & CONN_CLOSING) == 0)) {
-      uint8_t* recv_buf = w->bufs + recv_buf_idx* RECV_BUF_CAP;
+      uint8_t* recv_buf = w->bufs + recv_buf_idx * RECV_BUF_CAP;
       switch(c->status & CONN_PEER) {
         case PEER_CLIENT: conn_req(w, c, recv_buf, res);        break;
         case PEER_ADMIN:  admin_on_recv(w, c, recv_buf, res);   break;
@@ -355,7 +373,7 @@ static void worker_on_timer(struct worker* w) {
     w->log.status |= LOG_WRITE_WANTED;
   }
 
-  int not_closing = (w->status & WKR_CLOSING) != 0;
+  int not_closing = (w->status & WKR_CLOSING) == 0;
   w->shard_ticks++;
   for(int i = 0; i < SHARDS_CAP; i++) {
     struct shard* s = w->shards[i];
@@ -373,7 +391,10 @@ static void worker_on_timer(struct worker* w) {
 
     if(shard_write) wal->status |= WAL_WRITE_WANTED;
     if(shard_flush) wal->status |= WAL_FSYNC_WANTED;
-    if(not_closing) worker_shard_service(w, s);
+    if(not_closing) {
+      worker_shard_service(w, s);
+      if(w->shards[i] == NULL) continue; // TODO: move out of if(not_closing)?
+    }
     wal_pump(w, wal, s->idx);
   }
 
@@ -578,13 +599,14 @@ void* worker_main(void* arg) {
   }
   io_uring_buf_ring_advance(w.br, RECV_BUF_POOL_CAP);
   
-  for(uint32_t id = 0; id < SHARDS_CAP; id++) {
-    if(cfg->role[id] == SHARD_ROLE_NONE) continue;
-    struct shard* s = worker_shard_open(&w, id);
+  for(uint32_t idx = 0; idx < SHARDS_CAP; idx++) {
+    if(cfg->role[idx] == SHARD_ROLE_NONE) continue;
+    if(cfg->wipe[idx]) worker_shard_unlink(idx);
+    struct shard* s = worker_shard_open(&w, idx);
     if(s == NULL) goto error_shards;
-    if(cfg->role[id] == SHARD_ROLE_REPLICA) {
+    if(cfg->role[idx] == SHARD_ROLE_REPLICA) {
       s->status |= SHARD_REPLICA | SHARD_FOLLOWING;
-      s->follow_addr = cfg->follow[id];
+      s->follow_addr = cfg->follow[idx];
     }
   }
 
@@ -592,16 +614,12 @@ void* worker_main(void* arg) {
   if(result < 0) goto error_shards;
 
   memset(w.socket_fds, -1, sizeof(w.socket_fds));
-  w.socket_fds[PEER_CLIENT] = listener_init(cfg->client_port, SOMAXCONN);
+  w.socket_fds[PEER_CLIENT] = listener_init(&cfg->client_ip, SOMAXCONN);
   if(w.socket_fds[PEER_CLIENT] < 0) goto error_sockets;
-  if(cfg->admin_port != 0) {
-    w.socket_fds[PEER_ADMIN] = listener_init(cfg->admin_port, SOMAXCONN);
-    if(w.socket_fds[PEER_ADMIN] < 0) goto error_sockets;
-  }
-  if(cfg->node_port != 0) {
-    w.socket_fds[PEER_NODE] = listener_init(cfg->node_port, SOMAXCONN);
-    if(w.socket_fds[PEER_NODE] < 0) goto error_sockets;
-  }
+  w.socket_fds[PEER_ADMIN] = listener_init(&cfg->admin_ip, SOMAXCONN);
+  if(w.socket_fds[PEER_ADMIN] < 0) goto error_sockets;
+  w.socket_fds[PEER_NODE] = listener_init(&cfg->node_ip, SOMAXCONN);
+  if(w.socket_fds[PEER_NODE] < 0) goto error_sockets;
 
   w.tick_ts.tv_sec = 0;
   w.tick_ts.tv_nsec = TICK_NS;

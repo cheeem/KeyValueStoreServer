@@ -37,10 +37,11 @@ struct shard {
 };
 
 struct config {
-  uint16_t client_port;
-  uint16_t admin_port; // 0 = admin listener disabled
-  uint16_t node_port;  // 0 = node listener disabled
+  struct sockaddr_in client_ip;
+  struct sockaddr_in admin_ip;
+  struct sockaddr_in node_ip;
   uint8_t role[SHARDS_CAP];
+  uint8_t wipe[SHARDS_CAP];
   struct sockaddr_in follow[SHARDS_CAP];
 };
 
@@ -52,6 +53,7 @@ struct worker {
   struct conn *conns;
   struct io_uring_buf_ring *br;
   uint8_t* bufs;
+  uint32_t map_gen;
   uint32_t conns_len;
   uint32_t status;
   int socket_fds[SOCKETS_CAP];
@@ -78,7 +80,8 @@ enum shard_status_mask {
   SHARD_PAUSED    = (1 << 1),
   SHARD_FOLLOWING = (1 << 2),
   SHARD_DIALING   = (1 << 3), 
-  SHARD_REBUILD   = (1 << 4)
+  SHARD_REBUILD   = (1 << 4),
+  SHARD_DROP      = (1 << 5)
 };
 
 enum shard_role {
@@ -110,6 +113,7 @@ enum cqe_op_type {
   CQE_SIGNAL
 };
 
-struct shard* worker_shard_open(struct worker* w, uint32_t id);
+struct shard* worker_shard_open(struct worker* w, uint32_t idx);
+void worker_shard_unlink(uint32_t idx);
 void worker_state_save(const struct worker* w);
 void* worker_main(void* arg);

@@ -1,5 +1,5 @@
 #pragma once
 
-#include <stdint.h>
+#include <arpa/inet.h>
 
-int listener_init(uint16_t port, int backlog);
+int listener_init(const struct sockaddr_in* socket_addr_in, int backlog);

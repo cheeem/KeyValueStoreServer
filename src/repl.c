@@ -10,27 +10,17 @@
 #include "wal.h"
 #include "repl.h"
 
-int addr_make(struct sockaddr_in* addr, const char* ip, uint32_t port) {
-  memset(addr, 0, sizeof(*addr));
-  addr->sin_family = AF_INET;
-  addr->sin_port = htons((uint16_t)port);
-  return 
-    inet_pton(AF_INET, ip, &addr->sin_addr) == 1 && 
-    port > 0 && 
-    port < 65536 ? 0 : -1;
-}
-
 void repl_drop_link(struct worker* w, struct shard* s) {
   if(s->conn_idx < 0) return;
   conn_start_close(w, &w->conns[s->conn_idx]);
 }
 
 void repl_on_conn_close(struct worker* w, struct conn* c) {
-  uint8_t shard_idx;
+  uint8_t shard_idx = c->shard_idx;
   if(shard_idx >= SHARDS_CAP) goto end;
   struct shard* s = w->shards[shard_idx];
   if(s == NULL) goto end;
-  if(s->conn_idx != c->conn_idx) goto end;
+  if((uint32_t)s->conn_idx != c->conn_idx) goto end;
   s->conn_idx = -1;
   int redial = (c->status & CONN_REPL_REPLICA) && (s->status & SHARD_FOLLOWING);
   if(redial) s->dial_wait = REPL_DIAL_WAIT_TICKS;
@@ -94,11 +84,12 @@ void repl_on_connect(struct worker* w, struct conn* c, int res) {
     return;
   }
 
+  uint8_t shard_idx = c->shard_idx;
   if(c->shard_idx >= SHARDS_CAP) goto close;
   struct shard* s = w->shards[shard_idx];
   if(res < 0 || s == NULL) goto close;
 
-  int result = conn_arm_recv(w, c); 
+  result = conn_arm_recv(w, c); 
   if(result < 0) goto close;
 
   // hello
@@ -112,7 +103,7 @@ void repl_on_connect(struct worker* w, struct conn* c, int res) {
   c->resp_ptr = c->resp_buf;
   c->resp_len = REPL_HELLO_LEN;
   c->resp_sent = 0;
-  int result = conn_start_send(w, c);
+  result = conn_start_send(w, c);
   if(result < 0) goto close;
 
   return;
@@ -151,7 +142,7 @@ static int replica_take_record(struct shard* s, const uint8_t* rec, size_t rec_l
 static void replica_on_recv(struct worker* w, struct conn* c, const uint8_t* data, uint32_t len) {
   uint8_t shard_idx = c->shard_idx;
   if(shard_idx >= SHARDS_CAP) goto close;
-  struct shard* s = w->shard[shard_idx];
+  struct shard* s = w->shards[shard_idx];
   int not_replica = s == NULL || (s->status & SHARD_REPLICA) == 0;
   if(not_replica) goto close;
 
@@ -338,9 +329,8 @@ static void primary_on_recv(struct worker* w, struct conn* c, const uint8_t* dat
       return;
     }
 
-    // newest hello wins: a half-dead old conn must not block a reconnecting replica
-    int has_old = s->conn_idx >= 0 && s->conn_idx != (int16_t)c->conn_idx;
-    if(has_old) conn_start_close(w, &w->conns[s->conn_idx]);
+    int not_newest_conn = s->conn_idx >= 0 && s->conn_idx != (int16_t)c->conn_idx;
+    if(not_newest_conn) conn_start_close(w, &w->conns[s->conn_idx]);
 
     c->shard_idx = (uint8_t)shard_id;
     c->repl_offset = start;
@@ -391,7 +381,9 @@ void repl_on_durable(struct worker* w, struct shard* s) {
   struct conn* c = &w->conns[s->conn_idx];
   int unusable = ((c->status & CONN_IN_USE) == 0) || (c->status & CONN_CLOSING);
   if(unusable) return;
-  if(c->status & CONN_REPL_REPLICA) replica_ack(w, c, s);
-  else primary_pump(w, c);
+  if(c->status & CONN_REPL_REPLICA) 
+    replica_ack(w, c, s);
+  else 
+    primary_pump(w, c);
 }
 

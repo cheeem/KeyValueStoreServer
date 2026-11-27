@@ -1,6 +1,8 @@
 #include <stdint.h>
 #include <stddef.h>
+#include <stdio.h>
 #include <string.h>
+#include <arpa/inet.h>
 
 #include "parse.h"
 
@@ -71,4 +73,17 @@ int parse_int(const uint8_t* ptr, size_t len, int* out) {
 
   *out = n;
   return 0;
+}
+
+int parse_ip(struct sockaddr_in* ip, const char* str) {
+  char addr[16];
+  uint32_t port;
+  int result = sscanf(str, "%15[0-9.]:%u", addr, &port);
+  if(result != 2) return -1;
+  if(port <= 0 || port > 65535) return -1;
+  memset(ip, 0, sizeof(*ip));
+  ip->sin_family = AF_INET;
+  ip->sin_port = htons((uint16_t)port);
+  result = inet_pton(AF_INET, addr, &ip->sin_addr);
+  return -1 * (result != 1);
 }
