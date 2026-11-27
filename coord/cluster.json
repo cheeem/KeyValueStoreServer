@@ -1,0 +1,5 @@
+{ "nodes": 
+  [
+    {"id":"n0","admin_addr":"127.0.0.1:10000","nginx_addr":"127.0.0.1:9000","replication_addr":"127.0.0.1","replication_port":11000 }
+  ] 
+}

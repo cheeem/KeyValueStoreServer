@@ -1,0 +1,18 @@
+{ 
+  "shards":100, 
+  "poll_interval_ms":500, 
+  "http_timeout_ms":1000, 
+  "failure_threshold":3, 
+  "recovery_threshold":2,
+  "nginx_dir":"../nginx", 
+  "nginx_binary":"nginx", 
+  "state_file":"./state/map.json", 
+  "reload_grace_ms":1000,
+  "max_primary_skew":2, 
+  "max_replica_skew":4, 
+  "max_moves_per_cycle":2, 
+  "rebalance_cooldown_sec":30,
+  "replace_replica_after_sec":0, 
+  "ready_lag_bytes":65536, 
+  "require_synced_failover":false
+}
