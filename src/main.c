@@ -58,8 +58,8 @@ int main(int argc, char** argv) {
     int result = 0;
     if(strcmp(a, "--dir") == 0) dir = v;
     else if(strcmp(a, "--nginx-addr") == 0) result = parse_ip(&cfg.client_ip, v);
-    else if(strcmp(a, "--coord-addr") == 0) result = parse_ip(&cfg.admin_ip, v);
-    else if(strcmp(a, "--node-addr")  == 0) result = parse_ip(&cfg.node_ip, v);
+    else if(strcmp(a, "--coord-addr") == 0) result = parse_ip(&cfg.admin_ip,  v);
+    else if(strcmp(a, "--node-addr" ) == 0) result = parse_ip(&cfg.node_ip,   v);
     else goto use;
 
     if(result < 0) {

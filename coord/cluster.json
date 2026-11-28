@@ -1,5 +1,25 @@
 { "nodes": 
   [
-    {"id":"n0","admin_addr":"127.0.0.1:10000","nginx_addr":"127.0.0.1:9000","replication_addr":"127.0.0.1","replication_port":11000 }
+    {
+      "id":"n0",
+      "admin_addr":"127.0.0.1:10000",
+      "nginx_addr":"127.0.0.1:9000",
+      "replication_addr":"127.0.0.1",
+      "replication_port":11000 
+    },
+    {
+      "id":"n1",
+      "admin_addr":"127.0.0.1:10001",
+      "nginx_addr":"127.0.0.1:9001",
+      "replication_addr":"127.0.0.1",
+      "replication_port":11001
+    },
+    {
+      "id":"n2",
+      "admin_addr":"127.0.0.1:10002",
+      "nginx_addr":"127.0.0.1:9002",
+      "replication_addr":"127.0.0.1",
+      "replication_port":11002
+    }
   ] 
 }
