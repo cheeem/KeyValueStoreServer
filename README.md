@@ -45,7 +45,7 @@ go build -o ../bin/coord
 ## Configure
 Field by field break down coming soon!  
   
-**cluster.json**: define nodes and the ports they listen on here  
+**cluster.json**: define nodes and the ports they listen on.  
 ```json
 { "nodes": 
   [
@@ -73,7 +73,7 @@ Field by field break down coming soon!
   ] 
 }
 ```
-**config.json**: configure the coordinator and its failover and recovery behavior  
+**config.json**: configure the coordinator and its failover and recovery behavior.  
 ```json
 { 
   "shards":100, 
