@@ -17,7 +17,6 @@ struct shard;
 
 enum repl_reply { REPL_OK = 0, REPL_DIVERGED = 1, REPL_REFUSED = 2 };
 
-int addr_make(struct sockaddr_in* addr, const char* ip, unsigned port);
 void repl_dial(struct worker* w, struct shard* s);
 void repl_drop_link(struct worker* w, struct shard* s);
 void repl_on_socket(struct worker* w, uint32_t shard_idx, int res);
@@ -27,4 +26,3 @@ void repl_on_recv(struct worker* w, struct conn* c, const uint8_t* data, uint32_
 void repl_on_sent(struct worker* w, struct conn* c);
 void repl_on_durable(struct worker* w, struct shard* s);
 void repl_on_conn_close(struct worker* w, struct conn* c);
-

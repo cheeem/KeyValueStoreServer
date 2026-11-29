@@ -336,9 +336,12 @@ func (co *Coordinator) healthyIDs() []string {
 
 func (co *Coordinator) updateReady() {
 	for i, s := range co.placement.Shards {
-		p := co.rt[s.Primary]
-		if !p.Healthy || s.Replica == "" {
+		if s.Replica == "" {
 			co.ready[i] = false
+			continue
+		}
+		p := co.rt[s.Primary]
+		if !p.Up {
 			continue
 		}
 		lag, ok := p.Lag[i]
@@ -419,6 +422,10 @@ func (co *Coordinator) replaceReplicas() bool {
 		if r.Healthy || time.Since(r.DownSince) < after {
 			continue
 		}
+		// TODO: consider a multi-replica system that has book-keeping of offsets to
+		// avoid re-building of replicas after dropping. 
+		// Same with old primaries on recovered nodes. Full copies get more 
+		// expensive the longer the server runs.
 		fmt.Printf("shard=%d replica %s down too long, dropping it\n", i, s.Replica)
 		s.Replica = ""
 		co.ready[i] = false
@@ -795,6 +802,7 @@ func (co *Coordinator) run(ctx context.Context) error {
 	}
 }
 
+// TODO: split this up into multiple files for readability
 func main() {
 	clusterPath := flag.String("cluster", "./cluster.json", "nodes")
 	configPath := flag.String("config", "./config.json", "settings")
