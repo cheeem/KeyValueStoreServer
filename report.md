@@ -1,4 +1,4 @@
-## Assignment 3
+# Assignment 3
 Jackson Werner, Ali Imihy  
 
 ## Distributed KV Store Stack
