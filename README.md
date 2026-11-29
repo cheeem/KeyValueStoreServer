@@ -96,8 +96,8 @@ Field by field break down coming soon!
 ```
 **\[NOTE\]** Shards MUST be set to 100. Nodes use hard coded `#define` macros
 and shard indexes are often encoded as 8-bit integers. If requested, we can
-deliver configurable node by making changes to relevant types and macros in the
-KV store node.  
+deliver configurable shard counts with changes to relevant types and macros in 
+the KV store node codebase in `src/`.  
 ## Run 
 ```bash
 ./bin/server --dir [DIR] --nginx-addr [ADDR]:[PORT] --coord-addr [ADDR]:[PORT] --node-addr [ADDR]:[PORT] 
